@@ -1,0 +1,111 @@
+# Qwen4-35B-in-python
+
+A minimal, readable Python and Triton inference engine for running the `Qwen4-35B-A3B` text model strictly inside a 4 GiB VRAM and 6 GiB RAM budget by streaming routed experts directly from NVMe SSD.
+
+## Language
+
+### Model Scope
+
+**Target checkpoint**:
+`Qwen4-35B-A3B`, the sole model checkpoint this engine implements: its 40-layer hybrid text decoder plus its **PLE table**. Its vision encoder is out of scope.
+_Avoid_: Qwen4 (unqualified), VLM, multimodal model
+
+**DeltaNet layer**:
+One of the 30 linear-attention layers in the **Target checkpoint**, updating a fixed-size **Recurrent state** per token rather than attending over past tokens.
+_Avoid_: SSM layer, linear layer, recurrent layer
+
+**Sparse-attention layer**:
+One of the 10 Qwen Sparse Attention (QSA) layers in the **Target checkpoint** (every fourth layer), selecting up to `indexer_budget` (2,048) past tokens from its **KV cache** via a learned indexer.
+_Avoid_: full-attention layer, global layer, attention layer (unqualified)
+
+**Recurrent state**:
+The fixed-size per-head memory and short convolution buffer carried across tokens by each **DeltaNet layer**. Its size does not grow with context length.
+_Avoid_: SSM state, hidden state, cache
+
+**KV cache**:
+The stored keys and values (plus indexer keys) kept across past tokens by each **Sparse-attention layer**. Only **Sparse-attention layers** have one.
+_Avoid_: cache (unqualified), state
+
+**Hyper-connection**:
+The four-stream residual mechanism (`hc_count: 4`, `hc_lowrank: 256`) that mixes parallel residual streams around each sub-layer in the **Target checkpoint**.
+_Avoid_: residual connection (unqualified), skip connection
+
+**MoE block**:
+The feed-forward block present in every layer of the **Target checkpoint**, routing each token through 8 of 256 **Routed experts** plus 1 shared expert.
+_Avoid_: MLP, FFN (unqualified), experts
+
+**Routed expert**:
+One of the 256 conditional feed-forward triplets (`gate`, `up`, `down`) inside a layer's **MoE block**, stored on NVMe inside the **Pinned GGUF** and promoted into faster **Residency tiers** on demand.
+_Avoid_: expert weight, shard, slab
+
+**PLE table**:
+The Per-Layer N-gram Embedding lookup table (~20.5B parameters, applied at layer 2) queried sparsely on each token (16 rows per token for bigrams and trigrams) and required for text **Parity** with the **Target checkpoint**.
+_Avoid_: engram, embedding table (unqualified — that refers to the token embedding), n-gram weights
+
+**MTP head**:
+The Multi-Token Prediction layer (`blk.40`) bundled inside the **Pinned GGUF** for speculative decoding. Deferred past v1.
+_Avoid_: draft model, nextn layer
+
+### Storage & Residency
+
+**Pinned GGUF**:
+The single unmodified `bartowski/Qwen4-35B-A3B-GGUF` (`Qwen4-35B-A3B-Q4_0.gguf`) weight file identified by its Hugging Face revision and SHA-256. Both this engine and the **Baseline** read this exact file directly with zero disk repacking.
+_Avoid_: the weights, the GGUF (unqualified), repacked bundle
+
+**Memory envelope**:
+The hard operating budget this engine is built and verified against: `≤ 4 GiB` GPU VRAM and `≤ 6 GiB` host RAM on Linux/WSL2.
+_Avoid_: hardware limit, laptop specs
+
+**Residency tier**:
+One of the three storage levels holding **Routed experts** in descending speed and ascending capacity: the GPU **VRAM bank**, the host **RAM tier**, and the **Pinned GGUF** on NVMe SSD.
+_Avoid_: cache level, offload layer
+
+**VRAM bank**:
+The fixed-size pool of GPU slots holding hot **Routed experts** alongside the permanently resident non-expert backbone, **Recurrent state**, and **KV cache**.
+_Avoid_: GPU cache, expert memory
+
+**RAM tier**:
+The bounded pinned host-memory pool holding warm **Routed experts** evicted from the **VRAM bank** within the **Memory envelope**.
+_Avoid_: CPU cache, host offload
+
+**Expert slot**:
+A fixed-size allocation inside the **VRAM bank** or **RAM tier** storing one complete `(layer, expert_id)` **Routed expert** triplet.
+_Avoid_: cache entry, buffer slot, weight block
+
+**Staging buffer**:
+A dedicated fixed-size GPU workspace used to run cold one-off **Routed experts** (without evicting hot **Expert slots** from the **VRAM bank**) and to receive double-buffered chunks during **Conveyor prefill**.
+_Avoid_: scratchpad, temp tensor, bounce buffer (that refers to host `O_DIRECT` I/O memory)
+
+**Lookahead prefetch**:
+Speculative asynchronous SSD reading of layer `L+1`'s predicted **Routed experts** overlapped with layer `L`'s GPU computation.
+_Avoid_: preloading, background fetch
+
+**Conveyor prefill**:
+Prompt processing that streams each layer's active **Routed experts** sequentially off NVMe once per layer so prompt tokens share each disk read.
+_Avoid_: batched decode, chunked prefill (unqualified)
+
+### Correctness & Benchmarking
+
+**Reference**:
+The ground-truth implementation used to verify **Parity**: Hugging Face `transformers` (`qwen4_moe_text`) for the **Tiny config**, and local `llama.cpp` running the exact same **Pinned GGUF** for full 35B checks.
+_Avoid_: ground truth, oracle
+
+**Tiny config**:
+A shrunken synthetic `qwen4_moe_text` checkpoint preserving every structural feature (3 **DeltaNet layers** + 1 **Sparse-attention layer**, **Hyper-connections**, small **MoE blocks**, small **PLE table**) so unit **Parity** and cache tests run in seconds locally.
+_Avoid_: toy model, mini model
+
+**Parity**:
+Matching outputs between this engine and the **Reference** (and between the fast cached/Triton path and the uncached eager path) within stated numerical tolerances.
+_Avoid_: correctness, equivalence
+
+**Baseline**:
+Local `llama.cpp` running the exact same **Pinned GGUF** with default offload flags under the same **Memory envelope**, reported side-by-side with this engine (alongside `magnitude` when available).
+_Avoid_: competitor, reference
+
+**Tuned baseline**:
+Local `llama.cpp` running the exact same **Pinned GGUF** with tuned offload flags under the same **Memory envelope**, reported alongside the **Baseline** so headline claims never cherry-pick against defaults.
+_Avoid_: best-case llama.cpp, optimized baseline
+
+**SSD probe**:
+The standalone local benchmark command (`bench-ssd`) that measures random expert-sized `O_DIRECT` NVMe throughput and predicts expected `Qwen4-35B-A3B` decode speed before downloading the **Pinned GGUF**.
+_Avoid_: disk test, hardware check
