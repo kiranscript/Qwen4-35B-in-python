@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -12,13 +13,21 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, TextIO
 
 import numpy as np
 
 from .io import AlignedBuffer, BlockReader, open_block_reader
+from .tokenizer import Qwen4Tokenizer, sample_next_token
+
+if TYPE_CHECKING:
+    import torch
+
+    from .engine import EngineStats
 
 _EXPERT_SLICE_BYTES = 576 * 1024
 _EXPERT_BURST_SLICES = 12  # 4 experts x 3 slices (gate/up/down)
@@ -230,6 +239,238 @@ def _format_bench_table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+class InferenceEngine(Protocol):
+    """Minimal inference seam implemented by ``Engine``."""
+
+    def prefill(self, token_ids: Sequence[int] | torch.Tensor) -> torch.Tensor: ...
+
+    def decode_step(self, token_id: int | torch.Tensor) -> torch.Tensor: ...
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    """Completed streaming generation output and stopping metadata."""
+
+    token_ids: list[int]
+    text: str
+    stop_reason: Literal["eos", "length", "max_seq_len"]
+    stop_token_id: int | None
+    elapsed_seconds: float
+    last_unfed_token: int | None = None
+
+
+def generate_stream(
+    engine: InferenceEngine,
+    tokenizer: Qwen4Tokenizer,
+    prompt_ids: Sequence[int],
+    *,
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    seed: int = 0,
+    stream: TextIO | None = None,
+    on_text: Callable[[str], None] | None = None,
+    stop_token_ids: AbstractSet[int] | None = None,
+    suppress_thinking: bool = False,
+) -> GenerationResult:
+    """Prefill ``prompt_ids`` and stream decoded UTF-8 tokens until stop or ``max_tokens``."""
+    import torch
+
+    if len(prompt_ids) == 0:
+        raise ValueError("prompt_ids must be non-empty.")
+    if max_tokens < 0:
+        raise ValueError(f"max_tokens must be >= 0, got {max_tokens}.")
+
+    active_stop_ids = tokenizer.stop_token_ids if stop_token_ids is None else stop_token_ids
+    think_start_id = tokenizer.special_tokens.get("<think>") if suppress_thinking else None
+    think_end_id = tokenizer.special_tokens.get("</think>") if suppress_thinking else None
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    generated_ids: list[int] = []
+    emitted_chunks: list[str] = []
+
+    def _emit(chunk: str) -> None:
+        if not chunk:
+            return
+        emitted_chunks.append(chunk)
+        if stream is not None:
+            stream.write(chunk)
+            stream.flush()
+        if on_text is not None:
+            on_text(chunk)
+
+    t0 = time.perf_counter()
+    logits = engine.prefill(prompt_ids)[-1]
+    generator = torch.Generator(device=logits.device).manual_seed(seed) if temperature > 0.0 else None
+
+    stop_reason: Literal["eos", "length", "max_seq_len"] = "length"
+    stop_token_id: int | None = None
+    in_thinking = False
+
+    for step in range(max_tokens):
+        next_token = sample_next_token(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            generator=generator,
+        )
+        if next_token in active_stop_ids:
+            stop_reason = "eos"
+            stop_token_id = next_token
+            break
+
+        generated_ids.append(next_token)
+        if suppress_thinking and think_start_id is not None and next_token == think_start_id:
+            _emit(utf8_decoder.decode(b"", final=True))
+            in_thinking = True
+        elif suppress_thinking and think_end_id is not None and next_token == think_end_id:
+            in_thinking = False
+        elif not in_thinking and not tokenizer.is_suppressed_token(next_token):
+            _emit(utf8_decoder.decode(tokenizer.decode_token_bytes(next_token), final=False))
+
+        if step + 1 < max_tokens:
+            state = getattr(engine, "state", None)
+            if state is not None and state.seq_len >= state.max_seq_len:
+                stop_reason = "max_seq_len"
+                break
+            logits = engine.decode_step(next_token)
+
+    _emit(utf8_decoder.decode(b"", final=True))
+    elapsed = time.perf_counter() - t0
+    last_unfed = generated_ids[-1] if (stop_reason != "eos" and generated_ids) else None
+    return GenerationResult(
+        token_ids=generated_ids,
+        text="".join(emitted_chunks),
+        stop_reason=stop_reason,
+        stop_token_id=stop_token_id,
+        elapsed_seconds=elapsed,
+        last_unfed_token=last_unfed,
+    )
+
+
+def format_engine_stats(stats: EngineStats) -> str:
+    """Format crisp ``EngineStats`` telemetry for ``--stats`` stderr output."""
+    mib = 1024 * 1024
+    return (
+        f"[stats] prefill={stats.prefill_tok_s:.2f} tok/s ({stats.prefill_tokens} tok) | "
+        f"decode={stats.decode_tok_s:.2f} tok/s ({stats.decode_tokens} tok) | "
+        f"hits: VRAM {stats.vram_hit_rate * 100:.1f}% ({stats.vram_hits}) "
+        f"RAM {stats.ram_hit_rate * 100:.1f}% ({stats.ram_hits}) "
+        f"NVMe {stats.nvme_miss_rate * 100:.1f}% ({stats.nvme_misses}) | "
+        f"prefetch={stats.prefetch_hit_rate * 100:.1f}% ({stats.prefetch_hits}/{stats.prefetch_issued}) | "
+        f"peak_vram={stats.peak_vram_bytes / mib:.1f} MiB | "
+        f"peak_rss={stats.peak_rss_bytes / mib:.1f} MiB | "
+        f"nvme={stats.nvme_gb_s:.2f} GB/s ({stats.nvme_bytes_read / mib:.2f} MiB)"
+    )
+
+
+def run_interactive_chat(
+    engine: InferenceEngine,
+    tokenizer: Qwen4Tokenizer,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    system: str | None = None,
+    thinking: bool = True,
+    raw: bool = False,
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    seed: int = 0,
+    show_stats: bool = False,
+) -> int:
+    """Run an interactive multi-turn chat loop preserving Recurrent state and KV cache across turns."""
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+    is_tty = bool(getattr(in_stream, "isatty", lambda: False)())
+
+    turn_index = 0
+    pending_tail_token: int | None = None
+
+    while True:
+        if is_tty:
+            err_stream.write("> ")
+            err_stream.flush()
+        line = in_stream.readline()
+        if line == "":
+            break
+        user_text = line.rstrip("\r\n")
+        cmd = user_text.strip()
+        if not cmd:
+            continue
+        if cmd in ("/exit", "/quit"):
+            break
+        if cmd == "/reset":
+            reset_fn = getattr(engine, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+            turn_index = 0
+            pending_tail_token = None
+            err_stream.write("[reset: Recurrent state and KV cache cleared]\n")
+            err_stream.flush()
+            continue
+
+        if raw:
+            turn_ids = tokenizer.encode_segment(user_text, allow_special=False)
+        else:
+            turn_ids = tokenizer.encode_chat_turn(
+                user_text,
+                turn_index=turn_index,
+                system=system,
+                thinking=thinking,
+            )
+        if pending_tail_token is not None:
+            turn_ids = [pending_tail_token, *turn_ids]
+        if not turn_ids:
+            continue
+
+        try:
+            result = generate_stream(
+                engine,
+                tokenizer,
+                turn_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=seed,
+                stream=out_stream,
+                suppress_thinking=not thinking,
+            )
+        except ValueError as exc:
+            err_stream.write(f"qwen4-ssd generate error: {exc} (use /reset to clear context)\n")
+            err_stream.flush()
+            continue
+
+        out_stream.write("\n")
+        out_stream.flush()
+        pending_tail_token = result.last_unfed_token
+        turn_index += 1
+        if show_stats:
+            stats_fn = getattr(engine, "stats", None)
+            if callable(stats_fn):
+                err_stream.write(format_engine_stats(stats_fn()) + "\n")
+                err_stream.flush()
+
+    return 0
+
+
+class _ExplicitIntAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, int(values))
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI parser for ``qwen4-ssd``."""
     parser = argparse.ArgumentParser(
@@ -238,11 +479,84 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser(
+    generate = subparsers.add_parser(
         "generate",
         help="Run text generation from the Pinned GGUF or interactive chat.",
         description="Run Qwen4-35B-A3B text generation from a Pinned GGUF.",
     )
+    generate.add_argument(
+        "-m",
+        "--model",
+        type=Path,
+        default=None,
+        help="Path to a GGUF file or directory (default: download/use Pinned GGUF).",
+    )
+    generate.add_argument(
+        "-p",
+        "--prompt",
+        type=str,
+        default=None,
+        help="One-shot prompt text (omit to start interactive multi-turn chat).",
+    )
+    generate.add_argument(
+        "--raw",
+        action="store_true",
+        help="Bypass ChatML template and encode prompt/input as raw plain text.",
+    )
+    generate.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Set reasoning effort off (<think></think>) and suppress <think>...</think> blocks.",
+    )
+    generate.add_argument(
+        "--system",
+        type=str,
+        default=None,
+        help="Optional system prompt inserted after Qwen4's reasoning-effort header.",
+    )
+    generate.add_argument("--max-tokens", type=int, default=256, help="Maximum tokens per generation (default: 256).")
+    generate.add_argument(
+        "--temp",
+        "--temperature",
+        dest="temp",
+        type=float,
+        default=0.0,
+        help="Sampling temperature (0.0 selects deterministic greedy decoding, default: 0.0).",
+    )
+    generate.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling p in (0.0, 1.0] (default: 1.0).")
+    generate.add_argument("--top-k", type=int, default=0, help="Top-k filtering limit (0 disables, default: 0).")
+    generate.add_argument("--seed", type=int, default=0, help="Random seed for sampling when --temp > 0 (default: 0).")
+    generate.add_argument(
+        "--max-context",
+        type=int,
+        default=8192,
+        action=_ExplicitIntAction,
+        help="Maximum context length for state and KV cache (default: 8192).",
+    )
+    generate.set_defaults(_max_context_explicit=False)
+    generate.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
+    generate.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
+    generate.add_argument(
+        "--cache-policy",
+        choices=("lfu", "lru"),
+        default="lfu",
+        help="Expert residency eviction policy (default: lfu).",
+    )
+    generate.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
+    generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
+    generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
+    generate.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Target compute device (default: cuda if available else cpu).",
+    )
+    generate.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print prefill/decode tok/s, cache hit rates, peak VRAM/RSS, and NVMe GB/s to stderr.",
+    )
+
     bench_ssd = subparsers.add_parser(
         "bench-ssd",
         help="Run the zero-download O_DIRECT NVMe SSD probe.",
@@ -286,9 +600,146 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _validate_generate_args(args: argparse.Namespace) -> str | None:
+    if args.max_tokens < 0:
+        return f"--max-tokens must be >= 0, got {args.max_tokens}."
+    if math.isnan(args.temp) or math.isinf(args.temp) or args.temp < 0.0:
+        return f"--temp must be finite and >= 0.0, got {args.temp}."
+    if math.isnan(args.top_p) or not (0.0 < args.top_p <= 1.0):
+        return f"--top-p must be in (0.0, 1.0], got {args.top_p}."
+    if args.top_k < 0:
+        return f"--top-k must be >= 0, got {args.top_k}."
+    if args.max_context <= 0:
+        return f"--max-context must be positive, got {args.max_context}."
+    if args.vram_cache_mb is not None and (not math.isfinite(args.vram_cache_mb) or args.vram_cache_mb < 0.0):
+        return f"--vram-cache-mb must be finite and >= 0, got {args.vram_cache_mb}."
+    if args.ram_cache_mb is not None and (not math.isfinite(args.ram_cache_mb) or args.ram_cache_mb < 0.0):
+        return f"--ram-cache-mb must be finite and >= 0, got {args.ram_cache_mb}."
+    if args.raw and args.system is not None:
+        return "--system cannot be used with --raw."
+    return None
+
+
+def _run_generate(
+    args: argparse.Namespace,
+    *,
+    stdin: TextIO,
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int:
+    if (err_msg := _validate_generate_args(args)) is not None:
+        stderr.write(f"qwen4-ssd generate error: {err_msg}\n")
+        stderr.flush()
+        return 2
+
+    import torch
+
+    from .engine import Engine
+    from .loader import VRAMBudgetError, load_gguf
+    from .tokenizer import load_tokenizer_from_gguf
+
+    device = args.device if args.device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    max_seq_len = args.max_context if getattr(args, "_max_context_explicit", True) else None
+
+    try:
+        with (
+            load_gguf(
+                args.model,
+                device=device,
+                max_seq_len=max_seq_len,
+                expected_sha256=args.sha256,
+                verify=not args.no_verify,
+            ) as model,
+            Engine(
+                model,
+                max_seq_len=max_seq_len,
+                vram_cache_mb=args.vram_cache_mb,
+                ram_cache_mb=args.ram_cache_mb,
+                cache_policy=args.cache_policy,
+                prefetch=not args.no_prefetch,
+            ) as engine,
+        ):
+            tok_source = model._block_readers[0].path if model._block_readers else args.model
+            assert tok_source is not None
+            tokenizer = load_tokenizer_from_gguf(tok_source)
+            thinking = not args.no_thinking
+            if args.prompt is not None:
+                prompt_ids = tokenizer.encode_chat_prompt(
+                    args.prompt,
+                    system=args.system,
+                    thinking=thinking,
+                    use_chat_template=not args.raw,
+                )
+                if not prompt_ids:
+                    stderr.write("qwen4-ssd generate error: Prompt tokenized to zero tokens.\n")
+                    stderr.flush()
+                    return 2
+                generate_stream(
+                    engine,
+                    tokenizer,
+                    prompt_ids,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temp,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    seed=args.seed,
+                    stream=stdout,
+                    suppress_thinking=args.no_thinking,
+                )
+                if args.stats:
+                    stderr.write(format_engine_stats(engine.stats()) + "\n")
+                    stderr.flush()
+                return 0
+            return run_interactive_chat(
+                engine,
+                tokenizer,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                system=args.system,
+                thinking=thinking,
+                raw=args.raw,
+                max_tokens=args.max_tokens,
+                temperature=args.temp,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                seed=args.seed,
+                show_stats=args.stats,
+            )
+    except VRAMBudgetError as exc:
+        stderr.write(f"qwen4-ssd generate error: {exc}\n")
+        stderr.flush()
+        return 1
+    except ValueError as exc:
+        stderr.write(f"qwen4-ssd generate error: {exc}\n")
+        stderr.flush()
+        return 2
+    except (OSError, RuntimeError) as exc:
+        stderr.write(f"qwen4-ssd generate error: {exc}\n")
+        stderr.flush()
+        return 1
+    except KeyboardInterrupt:
+        stderr.write("qwen4-ssd generate interrupted.\n")
+        stderr.flush()
+        return 130
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
     """CLI entrypoint for ``qwen4-ssd``."""
     args = build_parser().parse_args(argv)
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    if args.command == "generate":
+        return _run_generate(args, stdin=in_stream, stdout=out_stream, stderr=err_stream)
+
     if args.command == "bench-ssd":
         try:
             report = run_bench_ssd(
@@ -298,21 +749,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
             )
         except ValueError as exc:
-            print(f"qwen4-ssd bench-ssd error: {exc}", file=sys.stderr)
+            print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 2
         except OSError as exc:
-            print(f"qwen4-ssd bench-ssd error: {exc}", file=sys.stderr)
+            print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 1
         except KeyboardInterrupt:
-            print("qwen4-ssd bench-ssd interrupted; temporary probe file removed.", file=sys.stderr)
+            print("qwen4-ssd bench-ssd interrupted; temporary probe file removed.", file=err_stream)
             return 130
         if args.json:
-            print(json.dumps(report, indent=2))
+            print(json.dumps(report, indent=2), file=out_stream)
         else:
-            print(_format_bench_table(report))
+            print(_format_bench_table(report), file=out_stream)
         return 0
 
-    print(f"qwen4-ssd subcommand {args.command!r} is not implemented yet.", file=sys.stderr)
+    print(f"qwen4-ssd subcommand {args.command!r} is not implemented yet.", file=err_stream)
     return 1
 
 
