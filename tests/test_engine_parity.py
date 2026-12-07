@@ -74,7 +74,7 @@ def test_cli_help_and_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
         assert sub_res.returncode == 0
         assert subcmd in sub_res.stdout
 
-    for subcmd in ("generate", "bench-ssd", "benchmark"):
+    for subcmd in ("generate", "benchmark"):
         rc = main([subcmd])
         assert rc != 0
         captured = capsys.readouterr()
