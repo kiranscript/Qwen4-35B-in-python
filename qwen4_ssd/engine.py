@@ -6,12 +6,14 @@ import resource
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import Self
 
 import numpy as np
 import torch
 
+from .loader import DEFAULT_VRAM_RESERVE_BYTES, VRAMBudget, check_vram_budget, resolve_max_seq_len
 from .model import Qwen4Model
-from .state import Qwen4State
+from .state import Qwen4State, state_vram_bytes
 
 
 @dataclass
@@ -72,13 +74,21 @@ class Engine:
         model: Qwen4Model,
         max_seq_len: int | None = None,
         kv_dtype: torch.dtype | None = None,
+        *,
+        vram_budget_bytes: int | None = None,
+        reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
     ) -> None:
         self.model = model.eval()
         self.config = model.config
-        self.device = model.embed_tokens.weight.device
-        self.dtype = model.embed_tokens.weight.dtype
-        resolved_max_seq_len = (
-            min(self.config.max_position_embeddings, 8192) if max_seq_len is None else max_seq_len
+        self.device = model.device
+        self.dtype = model.dtype
+        resolved_max_seq_len = resolve_max_seq_len(self.config, max_seq_len)
+        self._reserve_bytes = reserve_bytes
+        self._check_budget(
+            resolved_max_seq_len,
+            kv_dtype=kv_dtype,
+            vram_budget_bytes=vram_budget_bytes,
+            reserve_bytes=reserve_bytes,
         )
         self.state = Qwen4State.allocate(
             config=self.config,
@@ -88,13 +98,51 @@ class Engine:
             kv_dtype=kv_dtype,
         )
         self._stats = EngineStats()
+        self._nvme_bytes_offset = model._nvme_bytes_read
+        self._nvme_seconds_offset = model._nvme_read_seconds
+
+    def _check_budget(
+        self,
+        max_seq_len: int,
+        *,
+        kv_dtype: torch.dtype | None,
+        vram_budget_bytes: int | None,
+        reserve_bytes: int,
+    ) -> None:
+        if vram_budget_bytes is None and not (self.device.type == "cuda" and self.model._from_gguf):
+            return
+        resolved_kv = self.dtype if kv_dtype is None else kv_dtype
+        recurrent_b, kv_b = state_vram_bytes(self.config, max_seq_len, dtype=self.dtype, kv_dtype=resolved_kv)
+        budget = VRAMBudget(
+            backbone_bytes=self.model.vram_backbone_bytes,
+            q5_fold_delta_bytes=self.model.vram_q5_fold_delta_bytes,
+            recurrent_state_bytes=recurrent_b,
+            kv_cache_bytes=kv_b,
+            reserve_bytes=reserve_bytes,
+            max_seq_len=max_seq_len,
+            kv_dtype=resolved_kv,
+        )
+        check_vram_budget(
+            budget,
+            device=self.device,
+            vram_budget_bytes=vram_budget_bytes,
+            already_allocated_backbone=True,
+        )
 
     def allocate_state(
         self,
         max_seq_len: int,
         kv_dtype: torch.dtype | None = None,
+        *,
+        vram_budget_bytes: int | None = None,
     ) -> Qwen4State:
         """Allocate and attach a fresh ``Qwen4State`` for this engine."""
+        self._check_budget(
+            max_seq_len,
+            kv_dtype=kv_dtype,
+            vram_budget_bytes=vram_budget_bytes,
+            reserve_bytes=self._reserve_bytes,
+        )
         self.state = Qwen4State.allocate(
             config=self.config,
             max_seq_len=max_seq_len,
@@ -108,6 +156,8 @@ class Engine:
         """Reset Recurrent state, KV cache, sequence position, and telemetry."""
         self.state.reset()
         self._stats = EngineStats()
+        self._nvme_bytes_offset = self.model._nvme_bytes_read
+        self._nvme_seconds_offset = self.model._nvme_read_seconds
 
     def stats(self) -> EngineStats:
         """Return a snapshot of execution timings, hit/miss counts, and peak memory usage."""
@@ -117,7 +167,23 @@ class Engine:
             else 0
         )
         peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
-        return replace(self._stats, peak_vram_bytes=peak_vram, peak_rss_bytes=peak_rss)
+        return replace(
+            self._stats,
+            nvme_bytes_read=self.model._nvme_bytes_read - self._nvme_bytes_offset,
+            nvme_read_seconds=self.model._nvme_read_seconds - self._nvme_seconds_offset,
+            peak_vram_bytes=peak_vram,
+            peak_rss_bytes=peak_rss,
+        )
+
+    def close(self) -> None:
+        """Close underlying ``BlockReader`` resources attached to the model."""
+        self.model.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def _prepare_prefill_tokens(
         self, token_ids: Sequence[int] | torch.Tensor

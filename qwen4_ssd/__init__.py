@@ -2,17 +2,38 @@
 
 from .config import Qwen4Config
 from .engine import Engine, EngineStats
-from .model import PLELayer, PLETable, Qwen4Model
+from .loader import (
+    DEFAULT_VRAM_RESERVE_BYTES,
+    PINNED_Q4_0_GGUF,
+    PinnedGGUFManifest,
+    VRAMBudget,
+    VRAMBudgetError,
+    load_config_from_gguf,
+    load_gguf,
+    parse_gguf_header,
+)
+from .model import CPUTokenEmbedding, ExpertOffset, PLELayer, PLETable, QuantLinear, Qwen4Model
 from .state import DeltaNetState, Qwen4State, SparseAttentionState
 
 __all__ = [
+    "CPUTokenEmbedding",
+    "DEFAULT_VRAM_RESERVE_BYTES",
     "DeltaNetState",
     "Engine",
     "EngineStats",
+    "ExpertOffset",
+    "PINNED_Q4_0_GGUF",
     "PLELayer",
     "PLETable",
+    "PinnedGGUFManifest",
+    "QuantLinear",
     "Qwen4Config",
     "Qwen4Model",
     "Qwen4State",
     "SparseAttentionState",
+    "VRAMBudget",
+    "VRAMBudgetError",
+    "load_config_from_gguf",
+    "load_gguf",
+    "parse_gguf_header",
 ]
