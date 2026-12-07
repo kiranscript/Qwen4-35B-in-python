@@ -738,32 +738,43 @@ class QSAIndexer(nn.Module):
         query_counts = torch.arange(past_len + 1, total_len + 1, device=device, dtype=torch.long)
         complete_groups = query_counts // ratio
         offsets = torch.arange(ratio, device=device, dtype=torch.long)
-
-        if total_groups > 0:
-            k_comp = state.compressed_k_cache[:total_groups].float()
-            scores = (
-                torch.matmul(q_idx.float(), k_comp.transpose(-1, -2)).relu().sum(dim=-2)
-                / math.sqrt(self.head_dim)
-            )
-            group_ids = torch.arange(total_groups, device=device, dtype=torch.long)
-            scores = scores.masked_fill(group_ids.unsqueeze(0) >= complete_groups.unsqueeze(1), float("-inf"))
-            k_sel = min(self.group_budget, total_groups)
-            top_scores, top_groups = torch.topk(scores, k_sel, dim=-1)
-            top_groups = top_groups.masked_fill(top_scores == float("-inf"), -1)
-            selected_tokens = (top_groups.unsqueeze(-1) * ratio + offsets).flatten(-2).clamp_min(-1)
-        else:
-            selected_tokens = torch.empty((seq_len, 0), dtype=torch.long, device=device)
-
-        if ratio > 1:
-            tail_tokens = complete_groups.unsqueeze(-1) * ratio + offsets[:-1]
-            tail_tokens = tail_tokens.masked_fill(tail_tokens >= query_counts.unsqueeze(-1), -1)
-            selected_tokens = torch.cat((selected_tokens, tail_tokens), dim=-1)
-
         # Route -1 sentinel indices to an extra sink column so token 0 is never overwritten.
         mask = torch.zeros((seq_len, total_len + 1), dtype=torch.bool, device=device)
-        if selected_tokens.shape[-1] > 0:
-            sink_idx = torch.where(selected_tokens >= 0, selected_tokens, total_len)
-            mask.scatter_(1, sink_idx, True)
+
+        if total_groups > 0:
+            k_comp_t = state.compressed_k_cache[:total_groups].float().transpose(-1, -2)
+            group_ids = torch.arange(total_groups, device=device, dtype=torch.long)
+            k_sel = min(self.group_budget, total_groups)
+            inv_sqrt_d = 1.0 / math.sqrt(self.head_dim)
+            max_elems = 2 * 1024 * 1024
+            q_tile = (
+                seq_len
+                if seq_len * self.num_heads * total_groups <= max_elems
+                else max(1, min(128, max_elems // max(self.num_heads * total_groups, 1)))
+            )
+            for q0 in range(0, seq_len, q_tile):
+                q1 = min(q0 + q_tile, seq_len)
+                scores = torch.matmul(q_idx[q0:q1].float(), k_comp_t).relu().sum(dim=-2) * inv_sqrt_d
+                scores = scores.masked_fill(
+                    group_ids.unsqueeze(0) >= complete_groups[q0:q1].unsqueeze(1), float("-inf")
+                )
+                top_scores, top_groups = torch.topk(scores, k_sel, dim=-1)
+                top_groups = top_groups.masked_fill(top_scores == float("-inf"), -1)
+                sel = (top_groups.unsqueeze(-1) * ratio + offsets).flatten(-2).clamp_min(-1)
+                if ratio > 1:
+                    tail_tokens = complete_groups[q0:q1].unsqueeze(-1) * ratio + offsets[:-1]
+                    tail_tokens = tail_tokens.masked_fill(tail_tokens >= query_counts[q0:q1].unsqueeze(-1), -1)
+                    sel = torch.cat((sel, tail_tokens), dim=-1)
+                if sel.shape[-1] > 0:
+                    sink_idx = torch.where(sel >= 0, sel, total_len)
+                    mask[q0:q1].scatter_(1, sink_idx, True)
+        elif ratio > 1:
+            tail_tokens = complete_groups.unsqueeze(-1) * ratio + offsets[:-1]
+            tail_tokens = tail_tokens.masked_fill(tail_tokens >= query_counts.unsqueeze(-1), -1)
+            if tail_tokens.shape[-1] > 0:
+                sink_idx = torch.where(tail_tokens >= 0, tail_tokens, total_len)
+                mask.scatter_(1, sink_idx, True)
+
         return mask[:, :total_len]
 
 
@@ -818,17 +829,47 @@ class SparseAttention(nn.Module):
 
         mask = self.indexer(hidden_states, cos, sin, state, past_len)
 
-        if self.num_kv_groups > 1:
-            k_all = k_all.repeat_interleave(self.num_kv_groups, dim=0)
-            v_all = v_all.repeat_interleave(self.num_kv_groups, dim=0)
+        q_grouped = q.view(self.num_kv_heads, self.num_kv_groups, seq_len, self.head_dim)
+        k_exp_t = k_all.unsqueeze(1).transpose(-2, -1)
+        v_exp = v_all.unsqueeze(1)
 
-        attn_weights = torch.matmul(q, k_all.transpose(-2, -1)) * self.scaling
-        attn_weights = attn_weights.masked_fill(~mask.unsqueeze(0), float("-inf"))
-        attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
-        attn_out = torch.matmul(attn_probs, v_all).transpose(0, 1).contiguous()
-        attn_out = attn_out.reshape(seq_len, self.num_heads * self.head_dim)
-        attn_out = attn_out * torch.sigmoid(gate)
-        return self.o_proj(attn_out)
+        max_attn_elems = 2 * 1024 * 1024
+        q_chunk = (
+            seq_len
+            if self.num_heads * seq_len * total_len <= max_attn_elems
+            else max(1, min(128, max_attn_elems // max(self.num_heads * total_len, 1)))
+        )
+
+        attn_out = (
+            torch.empty((seq_len, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
+            if q_chunk < seq_len
+            else None
+        )
+        single_out: torch.Tensor | None = None
+        in_grad = torch.is_grad_enabled()
+        for q0 in range(0, seq_len, q_chunk):
+            q1 = min(q0 + q_chunk, seq_len)
+            attn_weights = torch.matmul(q_grouped[:, :, q0:q1, :], k_exp_t) * self.scaling
+            m_slice = ~mask[q0:q1].view(1, 1, q1 - q0, total_len)
+            if in_grad:
+                attn_weights = attn_weights.masked_fill(m_slice, float("-inf"))
+            else:
+                attn_weights.masked_fill_(m_slice, float("-inf"))
+            attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+            del attn_weights, m_slice
+            tile_out = torch.matmul(attn_probs, v_exp).reshape(self.num_heads, q1 - q0, self.head_dim).transpose(0, 1)
+            del attn_probs
+            if attn_out is not None:
+                attn_out[q0:q1].copy_(tile_out)
+                del tile_out
+            else:
+                single_out = tile_out.contiguous()
+
+        del mask
+        final_out = attn_out if attn_out is not None else single_out
+        assert final_out is not None
+        out_flat = final_out.reshape(seq_len, self.num_heads * self.head_dim) * torch.sigmoid(gate)
+        return self.o_proj(out_flat)
 
 
 class MoEExperts(nn.Module):
@@ -985,16 +1026,30 @@ class MoEBlock(nn.Module):
     ) -> torch.Tensor:
         top_weights, top_indices = self.route(hidden_states)
 
-        if residency is not None and layer_idx is not None and hidden_states.shape[0] == 1:
-            down_qt = self.experts._expert_offsets[0].down_quant_type
-            routed_out = residency.execute_decode(
-                layer_idx,
-                hidden_states,
-                top_indices,
-                top_weights,
-                down_qt,
-                use_triton=self.experts._use_triton,
+        if residency is not None and layer_idx is not None:
+            down_qt = (
+                self.experts._expert_offsets[0].down_quant_type
+                if self.experts._expert_offsets
+                else residency.expert_offsets[(layer_idx, 0)].down_quant_type
             )
+            if hidden_states.shape[0] == 1:
+                routed_out = residency.execute_decode(
+                    layer_idx,
+                    hidden_states,
+                    top_indices,
+                    top_weights,
+                    down_qt,
+                    use_triton=self.experts._use_triton,
+                )
+            else:
+                routed_out = residency.execute_prefill(
+                    layer_idx,
+                    hidden_states,
+                    top_indices,
+                    top_weights,
+                    down_qt,
+                    use_triton=self.experts._use_triton,
+                )
         else:
             routed_out = self.experts(hidden_states, top_indices, top_weights)
         shared_out = self.shared_expert(hidden_states)
@@ -1201,6 +1256,23 @@ class Qwen4Model(nn.Module):
         _, pred_indices = next_layer.mlp.route(next_mlp_in)
         residency.schedule_prefetch(next_layer_idx, pred_indices[0])
 
+    def _eval_lm_head(self, reduced: torch.Tensor, *, offload_to_cpu: bool = False) -> torch.Tensor:
+        rows = int(reduced.shape[0])
+        vocab_size = self.config.vocab_size
+        row_bytes = vocab_size * reduced.dtype.itemsize
+        max_tile_bytes = 16 * 1024 * 1024
+        if not offload_to_cpu and rows * row_bytes <= max_tile_bytes:
+            logits: torch.Tensor = self.lm_head(reduced)
+            return logits
+        out_device = torch.device("cpu") if offload_to_cpu else reduced.device
+        out = torch.empty((rows, vocab_size), dtype=reduced.dtype, device=out_device)
+        row_tile = max(1, max_tile_bytes // max(row_bytes, 1))
+        for start in range(0, rows, row_tile):
+            end = min(start + row_tile, rows)
+            tile_logits: torch.Tensor = self.lm_head(reduced[start:end])
+            out[start:end].copy_(tile_logits.to(device=out_device))
+        return out
+
     def forward(
         self,
         token_ids: torch.Tensor,
@@ -1208,6 +1280,9 @@ class Qwen4Model(nn.Module):
         ple_embeddings: dict[int, torch.Tensor] | torch.Tensor | None = None,
         *,
         residency: ResidencyManager | None = None,
+        return_last_only: bool = False,
+        compute_logits: bool = True,
+        offload_logits_to_cpu: bool = False,
     ) -> torch.Tensor:
         past_len = state.seq_len
         seq_len = int(token_ids.shape[0])
@@ -1266,6 +1341,11 @@ class Qwen4Model(nn.Module):
             )
         reduced = self.hyper_connection_mixer(hidden_states)
         assert isinstance(reduced, torch.Tensor)
-        logits: torch.Tensor = self.lm_head(reduced)
+        if not compute_logits:
+            logits = torch.empty((0, self.config.vocab_size), dtype=reduced.dtype, device=reduced.device)
+        elif return_last_only:
+            logits = self.lm_head(reduced[-1:])
+        else:
+            logits = self._eval_lm_head(reduced, offload_to_cpu=offload_logits_to_cpu)
         state.advance(seq_len)
         return logits

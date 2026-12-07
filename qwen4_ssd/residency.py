@@ -6,7 +6,7 @@ import heapq
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -186,9 +186,9 @@ class ResidencyManager:
         slot_bytes = self.layout.slot_bytes
         total_experts = config.num_hidden_layers * config.num_experts
 
-        min_staging = max(config.num_experts_per_tok, 2)
+        default_staging = max(2 * config.num_experts_per_tok, 16)
         if staging_slots is None:
-            resolved_staging = min_staging
+            resolved_staging = default_staging
         else:
             if staging_slots < config.num_experts_per_tok:
                 raise ValueError(
@@ -212,7 +212,7 @@ class ResidencyManager:
             self.vram_slots = min(total_experts, usable_vram // slot_bytes)
 
         bounce_sets = 3 if self.prefetch else 1
-        bounce_slots = max(config.num_experts_per_tok, 1)
+        bounce_slots = max(resolved_staging, 1)
         bounce_bytes = bounce_sets * bounce_slots * slot_bytes
 
         if ram_cache_mb is not None:
@@ -242,6 +242,16 @@ class ResidencyManager:
         self._prefetch_copy_recorded = [False, False]
         self._ram_d2h_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
         self._ram_d2h_recorded = False
+        self._conveyor_h2d_done: list[torch.cuda.Event] = (
+            [torch.cuda.Event(), torch.cuda.Event()] if self._is_cuda else []
+        )
+        self._conveyor_h2d_recorded = [False, False]
+        self._conveyor_compute_done: list[torch.cuda.Event] = (
+            [torch.cuda.Event(), torch.cuda.Event()] if self._is_cuda else []
+        )
+        self._conveyor_compute_recorded = [False, False]
+        self._decode_staging_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
+        self._decode_staging_recorded = False
         self._pending_prefetches: dict[int, _PendingPrefetch] = {}
 
         self._vram_pool = _PoolIndex(self.vram_slots, cache_policy)
@@ -340,6 +350,27 @@ class ResidencyManager:
         ]
         return reqs, loc.gate_bytes + loc.up_bytes + loc.down_bytes
 
+    def _submit_async_wave(self, reqs: Sequence[ReadRequest]) -> list[AsyncReadHandle]:
+        wave_qd = min(max(self.reader.queue_depth, 1), MAX_QUEUE_DEPTH)
+        return [self.reader.submit_async(reqs[start : start + wave_qd]) for start in range(0, len(reqs), wave_qd)]
+
+    def _await_async_handles(
+        self,
+        handles: Sequence[AsyncReadHandle],
+        total_bytes: int,
+        *,
+        record_stats: bool = True,
+    ) -> None:
+        t0 = time.perf_counter()
+        for handle in handles:
+            self.reader.wait_async(handle)
+        wait_elapsed = time.perf_counter() - t0
+        io_elapsed = sum(float(getattr(handle, "elapsed_seconds", 0.0)) for handle in handles)
+        if io_elapsed <= 0.0:
+            io_elapsed = wait_elapsed
+        if record_stats and self.stats_callback is not None and total_bytes > 0:
+            self.stats_callback(total_bytes, io_elapsed)
+
     def _drain_pending_prefetch(
         self, target_layer: int | None = None, *, record_stats: bool = True
     ) -> dict[ExpertKey, torch.Tensor]:
@@ -350,15 +381,7 @@ class ResidencyManager:
         pending = self._pending_prefetches.pop(target_layer, None)
         if pending is None:
             return {}
-        t0 = time.perf_counter()
-        for handle in pending.handles:
-            self.reader.wait_async(handle)
-        wait_elapsed = time.perf_counter() - t0
-        io_elapsed = sum(float(getattr(handle, "elapsed_seconds", 0.0)) for handle in pending.handles)
-        if io_elapsed <= 0.0:
-            io_elapsed = wait_elapsed
-        if record_stats and self.stats_callback is not None:
-            self.stats_callback(pending.total_bytes, io_elapsed)
+        self._await_async_handles(pending.handles, pending.total_bytes, record_stats=record_stats)
         buf = self._prefetch_bounce[pending.buf_set]
         return {key: buf[slot_idx] for key, slot_idx in pending.slot_by_key.items()}
 
@@ -402,8 +425,7 @@ class ResidencyManager:
             total_bytes += key_bytes
             slot_by_key[key] = idx
 
-        wave_qd = min(max(self.reader.queue_depth, 1), MAX_QUEUE_DEPTH)
-        handles = [self.reader.submit_async(reqs[start : start + wave_qd]) for start in range(0, len(reqs), wave_qd)]
+        handles = self._submit_async_wave(reqs)
         self.prefetch_issued += len(slot_by_key)
         self._pending_prefetches[layer_idx] = _PendingPrefetch(
             layer_idx=layer_idx,
@@ -438,6 +460,32 @@ class ResidencyManager:
             self.stats_callback(total_bytes, elapsed)
         return out
 
+    def _slot_weights(
+        self, slot: torch.Tensor, down_quant_type: QuantType
+    ) -> tuple[QuantTensor, QuantTensor, QuantTensor]:
+        h, i = self.layout.hidden_size, self.layout.intermediate_size
+        down_row = self.layout.down_row_bytes(down_quant_type)
+        down_bytes = self.layout.down_bytes(down_quant_type)
+        gate_qt = QuantTensor(
+            slot[self.layout.gate_offset : self.layout.up_offset].view(i, self.layout.gate_row_bytes),
+            QuantType.Q4_0,
+            i,
+            h,
+        )
+        up_qt = QuantTensor(
+            slot[self.layout.up_offset : self.layout.down_offset].view(i, self.layout.up_row_bytes),
+            QuantType.Q4_0,
+            i,
+            h,
+        )
+        down_qt = QuantTensor(
+            slot[self.layout.down_offset : self.layout.down_offset + down_bytes].view(h, down_row),
+            down_quant_type,
+            h,
+            i,
+        )
+        return gate_qt, up_qt, down_qt
+
     def _eval_ref_slots(
         self,
         x_1d: torch.Tensor,
@@ -445,34 +493,43 @@ class ResidencyManager:
         route_weights: list[float],
         down_quant_type: QuantType,
     ) -> torch.Tensor:
-        h, i = self.layout.hidden_size, self.layout.intermediate_size
-        down_row = self.layout.down_row_bytes(down_quant_type)
-        down_bytes = self.layout.down_bytes(down_quant_type)
         out = torch.zeros_like(x_1d, dtype=torch.float32)
         for slot_id, weight in zip(slot_ids, route_weights, strict=True):
             slot = self.vram_bank[slot_id] if slot_id < self.vram_slots else self.staging[slot_id - self.vram_slots]
-            gate_qt = QuantTensor(
-                slot[self.layout.gate_offset : self.layout.up_offset].view(i, self.layout.gate_row_bytes),
-                QuantType.Q4_0,
-                i,
-                h,
-            )
-            up_qt = QuantTensor(
-                slot[self.layout.up_offset : self.layout.down_offset].view(i, self.layout.up_row_bytes),
-                QuantType.Q4_0,
-                i,
-                h,
-            )
-            down_qt = QuantTensor(
-                slot[self.layout.down_offset : self.layout.down_offset + down_bytes].view(h, down_row),
-                down_quant_type,
-                h,
-                i,
-            )
+            gate_qt, up_qt, down_qt = self._slot_weights(slot, down_quant_type)
             g = ref_quant_linear(x_1d, gate_qt, out_dtype=torch.float32)
             u = ref_quant_linear(x_1d, up_qt, out_dtype=torch.float32)
             y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
             out.add_(y, alpha=weight)
+        return out
+
+    def _compute_prefill_batches(
+        self,
+        x: torch.Tensor,
+        batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        down_quant_type: QuantType,
+        *,
+        use_triton: bool,
+    ) -> torch.Tensor:
+        if self._is_cuda and use_triton:
+            from .kernels import ExpertBatch, triton_moe_prefill
+
+            return triton_moe_prefill(
+                x,
+                [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
+                self.layout,
+                down_quant_type,
+            )
+        out = torch.zeros_like(x, dtype=torch.float32)
+        for slot, rows, weights in batches:
+            if not rows.numel():
+                continue
+            gate_qt, up_qt, down_qt = self._slot_weights(slot, down_quant_type)
+            tokens = x.index_select(0, rows)
+            g = ref_quant_linear(tokens, gate_qt, out_dtype=torch.float32)
+            u = ref_quant_linear(tokens, up_qt, out_dtype=torch.float32)
+            y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
+            out.index_add_(0, rows, y * weights.float()[:, None])
         return out
 
     def _compute_slots(
@@ -630,6 +687,9 @@ class ResidencyManager:
             if miss_slots:
                 compute_stream.wait_stream(self._copy_stream)
                 miss_f32 = self._compute_slots(x_1d, miss_slots, miss_weights, down_quant_type, use_triton=use_triton)
+                if self._decode_staging_done is not None:
+                    self._decode_staging_done.record(compute_stream)
+                    self._decode_staging_recorded = True
                 out_f32 = miss_f32 if out_f32 is None else (out_f32 + miss_f32)
             assert out_f32 is not None
         else:
@@ -645,6 +705,209 @@ class ResidencyManager:
         self._sync_tier_transfers(pre_vram_slot, pre_ram_slot, staged_idx_by_key, demand_bufs, prefetched)
         return out_f32.to(hidden_states.dtype).unsqueeze(0)
 
+    @staticmethod
+    def _group_active_experts(
+        top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
+        top_k = int(top_k_index.shape[1])
+        flat_eids = top_k_index.reshape(-1)
+        flat_weights = top_k_weights.reshape(-1)
+        order = torch.argsort(flat_eids, stable=True)
+        sorted_eids = flat_eids[order]
+        sorted_tokens = order // top_k
+        sorted_weights = flat_weights[order]
+        unique_eids, counts = torch.unique_consecutive(sorted_eids, return_counts=True)
+        eids_list = [int(e) for e in unique_eids.tolist()]
+        counts_list = [int(c) for c in counts.tolist()]
+        grouped: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        off = 0
+        for eid, cnt in zip(eids_list, counts_list, strict=True):
+            grouped.append((eid, sorted_tokens[off : off + cnt], sorted_weights[off : off + cnt]))
+            off += cnt
+        return grouped
+
+    def execute_prefill(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        down_quant_type: QuantType,
+        *,
+        use_triton: bool = True,
+    ) -> torch.Tensor:
+        """Execute Conveyor prefill for one layer chunk across VRAM bank, RAM tier, and NVMe."""
+        if hidden_states.shape[0] == 0:
+            return torch.empty_like(hidden_states)
+
+        prefetched = self._drain_pending_prefetch(layer_idx)
+        if self._is_cuda and self._demand_copy_recorded and self._demand_copy_done is not None:
+            self._demand_copy_done.synchronize()
+            self._demand_copy_recorded = False
+
+        grouped = self._group_active_experts(top_k_index, top_k_weights)
+        pre_vram_slot: dict[ExpertKey, int] = dict(self._vram_pool.slots)
+        pre_ram_slot: dict[ExpertKey, int] = dict(self._ram_pool.slots)
+
+        vram_keys: list[ExpertKey] = []
+        vram_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        stream_items: list[tuple[ExpertKey, torch.Tensor, torch.Tensor]] = []
+
+        for eid, rows, weights in grouped:
+            key = (layer_idx, eid)
+            if key in pre_vram_slot:
+                self.vram_hits += 1
+                vram_keys.append(key)
+                vram_batches.append((self.vram_bank[pre_vram_slot[key]], rows, weights))
+            else:
+                if key in pre_ram_slot:
+                    self.ram_hits += 1
+                else:
+                    self.nvme_misses += 1
+                    if key in prefetched:
+                        self.prefetch_hits += 1
+                stream_items.append((key, rows, weights))
+
+        half = max(1, self.staging_slots // 2)
+        num_bufs = 2 if self.staging_slots >= 2 else 1
+        chunks = [stream_items[i : i + half] for i in range(0, len(stream_items), half)]
+
+        def submit_chunk_io(
+            chunk_idx: int,
+        ) -> tuple[int, list[AsyncReadHandle], int, dict[ExpertKey, torch.Tensor]]:
+            buf_idx = chunk_idx % num_bufs
+            nvme_keys = [k for k, _, _ in chunks[chunk_idx] if k not in pre_ram_slot and k not in prefetched]
+            if not nvme_keys:
+                return buf_idx, [], 0, {}
+            if self._is_cuda and self._conveyor_h2d_recorded[buf_idx]:
+                self._conveyor_h2d_done[buf_idx].synchronize()
+                self._conveyor_h2d_recorded[buf_idx] = False
+            reqs: list[ReadRequest] = []
+            demand_bufs: dict[ExpertKey, torch.Tensor] = {}
+            total_bytes = 0
+            base_slot = buf_idx * half
+            for idx, key in enumerate(nvme_keys):
+                dst_slot = self._demand_bounce[base_slot + idx]
+                k_reqs, k_bytes = self._expert_read_reqs(key, dst_slot)
+                reqs.extend(k_reqs)
+                total_bytes += k_bytes
+                demand_bufs[key] = dst_slot
+            return buf_idx, self._submit_async_wave(reqs), total_bytes, demand_bufs
+
+        next_io = submit_chunk_io(0) if chunks else None
+
+        if vram_batches:
+            out_f32 = self._compute_prefill_batches(hidden_states, vram_batches, down_quant_type, use_triton=use_triton)
+        else:
+            out_f32 = torch.zeros_like(hidden_states, dtype=torch.float32)
+
+        for key in vram_keys:
+            score = self._record_access(key)
+            self._vram_pool.touch(key, score, self._access_seq)
+
+        if not chunks:
+            return out_f32.to(hidden_states.dtype)
+
+        compute_stream = torch.cuda.current_stream(self.device) if self._is_cuda else None
+        if self._is_cuda and self._decode_staging_recorded:
+            assert self._copy_stream is not None and self._decode_staging_done is not None
+            self._copy_stream.wait_event(self._decode_staging_done)
+            self._decode_staging_recorded = False
+
+        pending_ram_keys: dict[ExpertKey, int] = {
+            k: pre_ram_slot[k] for k, _, _ in stream_items if k in pre_ram_slot
+        }
+        evicted_pending_ram: dict[ExpertKey, torch.Tensor] = {}
+        in_flight_ram_reads: dict[int, torch.cuda.Event] = {}
+
+        for chunk_idx, chunk in enumerate(chunks):
+            assert next_io is not None
+            buf_idx, handles, total_bytes, demand_bufs = next_io
+            next_io = None
+            if handles:
+                self._await_async_handles(handles, total_bytes, record_stats=True)
+            if num_bufs == 2 and chunk_idx + 1 < len(chunks):
+                next_io = submit_chunk_io(chunk_idx + 1)
+
+            base_slot = buf_idx * half
+            staged_idx_by_key: dict[ExpertKey, int] = {}
+            chunk_sources: list[tuple[int, torch.Tensor]] = []
+            eval_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            ram_slots_read: list[int] = []
+
+            for idx, (key, rows, weights) in enumerate(chunk):
+                s_idx = base_slot + idx
+                staged_idx_by_key[key] = s_idx
+                if key in pending_ram_keys:
+                    r_slot = pending_ram_keys.pop(key)
+                    src = self.ram_tier[r_slot]
+                    ram_slots_read.append(r_slot)
+                elif key in evicted_pending_ram:
+                    src = evicted_pending_ram.pop(key)
+                elif key in prefetched:
+                    src = prefetched[key]
+                else:
+                    src = demand_bufs[key]
+                chunk_sources.append((s_idx, src))
+                eval_batches.append((self.staging[s_idx], rows, weights))
+
+            if self._is_cuda:
+                assert self._copy_stream is not None and compute_stream is not None
+                if self._conveyor_compute_recorded[buf_idx]:
+                    self._copy_stream.wait_event(self._conveyor_compute_done[buf_idx])
+                if ram_slots_read and self._ram_d2h_recorded and self._ram_d2h_done is not None:
+                    self._copy_stream.wait_event(self._ram_d2h_done)
+                with torch.cuda.stream(self._copy_stream):
+                    for s_idx, cpu_src in chunk_sources:
+                        self.staging[s_idx].copy_(cpu_src, non_blocking=True)
+                    self._conveyor_h2d_done[buf_idx].record(self._copy_stream)
+                    self._conveyor_h2d_recorded[buf_idx] = True
+                for r_slot in ram_slots_read:
+                    in_flight_ram_reads[r_slot] = self._conveyor_h2d_done[buf_idx]
+                compute_stream.wait_event(self._conveyor_h2d_done[buf_idx])
+            else:
+                for s_idx, cpu_src in chunk_sources:
+                    self.staging[s_idx].copy_(cpu_src)
+
+            out_f32.add_(
+                self._compute_prefill_batches(hidden_states, eval_batches, down_quant_type, use_triton=use_triton)
+            )
+
+            cur_pre_vram = dict(self._vram_pool.slots)
+            cur_pre_ram = dict(self._ram_pool.slots)
+            for key, _, _ in chunk:
+                score = self._record_access(key)
+                self._admit_miss_policy(key, score, self._access_seq)
+
+            for pkey, old_r_slot in list(pending_ram_keys.items()):
+                if self._ram_pool.slots.get(pkey) != old_r_slot:
+                    if self._is_cuda and self._ram_d2h_recorded and self._ram_d2h_done is not None:
+                        self._ram_d2h_done.synchronize()
+                        self._ram_d2h_recorded = False
+                    evicted_pending_ram[pkey] = self.ram_tier[old_r_slot].clone()
+                    del pending_ram_keys[pkey]
+
+            if self._is_cuda and in_flight_ram_reads:
+                for rkey, r_slot in self._ram_pool.slots.items():
+                    if cur_pre_ram.get(rkey) != r_slot and (rkey in demand_bufs or rkey in prefetched):
+                        ev = in_flight_ram_reads.pop(r_slot, None)
+                        if ev is not None:
+                            ev.synchronize()
+
+            self._sync_tier_transfers(cur_pre_vram, cur_pre_ram, staged_idx_by_key, demand_bufs, prefetched)
+            if self._is_cuda:
+                assert compute_stream is not None
+                self._conveyor_compute_done[buf_idx].record(compute_stream)
+                self._conveyor_compute_recorded[buf_idx] = True
+            if num_bufs == 1 and chunk_idx + 1 < len(chunks):
+                next_io = submit_chunk_io(chunk_idx + 1)
+
+        if self._is_cuda and self._demand_copy_done is not None and any(self._conveyor_h2d_recorded):
+            assert self._copy_stream is not None
+            self._demand_copy_done.record(self._copy_stream)
+            self._demand_copy_recorded = True
+        return out_f32.to(hidden_states.dtype)
+
     def reset(self) -> None:
         self._drain_pending_prefetch(record_stats=False)
         if self._is_cuda and self._copy_stream is not None:
@@ -652,6 +915,9 @@ class ResidencyManager:
         if self._is_cuda and self._ram_d2h_recorded and self._ram_d2h_done is not None:
             self._ram_d2h_done.synchronize()
             self._ram_d2h_recorded = False
+        self._conveyor_h2d_recorded = [False, False]
+        self._conveyor_compute_recorded = [False, False]
+        self._decode_staging_recorded = False
         self.vram_hits = 0
         self.ram_hits = 0
         self.nvme_misses = 0
