@@ -13,10 +13,12 @@ from .loader import (
     parse_gguf_header,
 )
 from .model import CPUTokenEmbedding, ExpertOffset, PLELayer, PLETable, QuantLinear, Qwen4Model
+from .residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager
 from .state import DeltaNetState, Qwen4State, SparseAttentionState
 
 __all__ = [
     "CPUTokenEmbedding",
+    "DEFAULT_RAM_RESERVE_BYTES",
     "DEFAULT_VRAM_RESERVE_BYTES",
     "DeltaNetState",
     "Engine",
@@ -30,6 +32,7 @@ __all__ = [
     "Qwen4Config",
     "Qwen4Model",
     "Qwen4State",
+    "ResidencyManager",
     "SparseAttentionState",
     "VRAMBudget",
     "VRAMBudgetError",
