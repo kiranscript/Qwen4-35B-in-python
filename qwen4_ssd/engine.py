@@ -11,8 +11,9 @@ from typing import Self
 import numpy as np
 import torch
 
-from .loader import DEFAULT_VRAM_RESERVE_BYTES, VRAMBudget, check_vram_budget, resolve_max_seq_len
+from .loader import VRAMBudget, check_vram_budget, resolve_max_seq_len
 from .model import Qwen4Model
+from .residency import DEFAULT_RAM_RESERVE_BYTES, DEFAULT_VRAM_RESERVE_BYTES, ResidencyManager
 from .state import Qwen4State, state_vram_bytes
 
 
@@ -65,6 +66,10 @@ class EngineStats:
     def nvme_gb_s(self) -> float:
         return (self.nvme_bytes_read / 1e9) / self.nvme_read_seconds if self.nvme_read_seconds > 0.0 else 0.0
 
+    @property
+    def prefetch_hit_rate(self) -> float:
+        return self.prefetch_hits / self.prefetch_issued if self.prefetch_issued > 0 else 0.0
+
 
 class Engine:
     """Single-sequence inference engine managing mutable state across prefill and decode."""
@@ -77,6 +82,13 @@ class Engine:
         *,
         vram_budget_bytes: int | None = None,
         reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
+        residency: bool | ResidencyManager | None = None,
+        vram_cache_mb: float | None = None,
+        ram_cache_mb: float | None = None,
+        cache_policy: str = "lfu",
+        prefetch: bool = True,
+        ram_reserve_bytes: int = DEFAULT_RAM_RESERVE_BYTES,
+        ram_budget_bytes: int | None = None,
     ) -> None:
         self.model = model.eval()
         self.config = model.config
@@ -97,9 +109,72 @@ class Engine:
             dtype=self.dtype,
             kv_dtype=kv_dtype,
         )
+        self.residency: ResidencyManager | None = self._init_residency(
+            residency=residency,
+            max_seq_len=resolved_max_seq_len,
+            kv_dtype=kv_dtype,
+            vram_budget_bytes=vram_budget_bytes,
+            vram_reserve_bytes=reserve_bytes,
+            vram_cache_mb=vram_cache_mb,
+            ram_cache_mb=ram_cache_mb,
+            cache_policy=cache_policy,
+            prefetch=prefetch,
+            ram_reserve_bytes=ram_reserve_bytes,
+            ram_budget_bytes=ram_budget_bytes,
+        )
         self._stats = EngineStats()
         self._nvme_bytes_offset = model._nvme_bytes_read
         self._nvme_seconds_offset = model._nvme_read_seconds
+
+    def _init_residency(
+        self,
+        *,
+        residency: bool | ResidencyManager | None,
+        max_seq_len: int,
+        kv_dtype: torch.dtype | None,
+        vram_budget_bytes: int | None,
+        vram_reserve_bytes: int,
+        vram_cache_mb: float | None,
+        ram_cache_mb: float | None,
+        cache_policy: str,
+        prefetch: bool,
+        ram_reserve_bytes: int,
+        ram_budget_bytes: int | None,
+    ) -> ResidencyManager | None:
+        if isinstance(residency, ResidencyManager):
+            if residency.stats_callback is None:
+                residency.stats_callback = self.model._record_nvme_read
+            return residency
+        enabled = self.model._default_residency if residency is None else bool(residency)
+        if not enabled:
+            return None
+        if not self.model.expert_offsets or not self.model._block_readers:
+            if residency is True:
+                raise ValueError("Residency requires a GGUF-backed model with expert_offsets and BlockReader.")
+            return None
+
+        res_vram_budget: int | None = None
+        if vram_budget_bytes is not None:
+            resolved_kv = self.dtype if kv_dtype is None else kv_dtype
+            rec_b, kv_b = state_vram_bytes(self.config, max_seq_len, dtype=self.dtype, kv_dtype=resolved_kv)
+            used = self.model.vram_backbone_bytes + self.model.vram_q5_fold_delta_bytes + rec_b + kv_b
+            res_vram_budget = max(0, vram_budget_bytes - used)
+
+        return ResidencyManager(
+            self.config,
+            self.model.expert_offsets,
+            self.model._block_readers[0],
+            device=self.device,
+            vram_cache_mb=vram_cache_mb,
+            ram_cache_mb=ram_cache_mb,
+            cache_policy=cache_policy,
+            prefetch=prefetch,
+            vram_reserve_bytes=vram_reserve_bytes,
+            ram_reserve_bytes=ram_reserve_bytes,
+            vram_budget_bytes=res_vram_budget,
+            ram_budget_bytes=ram_budget_bytes,
+            stats_callback=self.model._record_nvme_read,
+        )
 
     def _check_budget(
         self,
@@ -155,6 +230,8 @@ class Engine:
     def reset(self) -> None:
         """Reset Recurrent state, KV cache, sequence position, and telemetry."""
         self.state.reset()
+        if self.residency is not None:
+            self.residency.reset()
         self._stats = EngineStats()
         self._nvme_bytes_offset = self.model._nvme_bytes_read
         self._nvme_seconds_offset = self.model._nvme_read_seconds
@@ -167,8 +244,14 @@ class Engine:
             else 0
         )
         peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+        res = self.residency
         return replace(
             self._stats,
+            vram_hits=res.vram_hits if res is not None else self._stats.vram_hits,
+            ram_hits=res.ram_hits if res is not None else self._stats.ram_hits,
+            nvme_misses=res.nvme_misses if res is not None else self._stats.nvme_misses,
+            prefetch_issued=res.prefetch_issued if res is not None else self._stats.prefetch_issued,
+            prefetch_hits=res.prefetch_hits if res is not None else self._stats.prefetch_hits,
             nvme_bytes_read=self.model._nvme_bytes_read - self._nvme_bytes_offset,
             nvme_read_seconds=self.model._nvme_read_seconds - self._nvme_seconds_offset,
             peak_vram_bytes=peak_vram,
@@ -176,7 +259,9 @@ class Engine:
         )
 
     def close(self) -> None:
-        """Close underlying ``BlockReader`` resources attached to the model."""
+        """Close residency resources and underlying ``BlockReader`` instances."""
+        if self.residency is not None:
+            self.residency.close()
         self.model.close()
 
     def __enter__(self) -> Self:
@@ -278,7 +363,7 @@ class Engine:
             ctx_len = self.config.ple_context_len
             next_history = np.concatenate((prev_history, cpu_tokens))[-ctx_len:] if ctx_len > 0 else prev_history
 
-        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings)
+        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings, residency=self.residency)
         if next_history is not None and self.state.ple_token_history is not None:
             self.state.ple_token_history.copy_(torch.from_numpy(np.ascontiguousarray(next_history)))
         self._stats.prefill_seconds += time.perf_counter() - t0
@@ -315,7 +400,7 @@ class Engine:
                 next_history = prev_history
 
         ids = torch.tensor([tok], dtype=torch.long, device=self.device)
-        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings)[0]
+        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings, residency=self.residency)[0]
         if next_history is not None and self.state.ple_token_history is not None:
             self.state.ple_token_history.copy_(torch.from_numpy(next_history))
         self._stats.decode_seconds += time.perf_counter() - t0

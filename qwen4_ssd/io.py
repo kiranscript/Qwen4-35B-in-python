@@ -11,12 +11,13 @@ import platform
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 PAGE_SIZE = 4096
 MAX_QUEUE_DEPTH = 8
@@ -171,6 +172,7 @@ class AsyncReadHandle:
     reader: BlockReader
     future: Future[list[ReadResult]]
     done: bool = False
+    elapsed_seconds: float = 0.0
 
 
 class BlockReader:
@@ -267,11 +269,20 @@ class BlockReader:
             results.extend(self._read_wave(requests[start : start + self.queue_depth]))
         return results
 
+    def _run_timed_batch(self, requests: Sequence[ReadRequest], handle: AsyncReadHandle) -> list[ReadResult]:
+        t0 = time.perf_counter()
+        try:
+            return self._read_batch(requests)
+        finally:
+            handle.elapsed_seconds = time.perf_counter() - t0
+
     def submit_async(self, requests: Sequence[ReadRequest]) -> AsyncReadHandle:
         with self._state_lock:
             if self.closed:
                 raise ValueError("BlockReader is closed.")
-            return AsyncReadHandle(self, self._driver.submit(self._read_batch, tuple(requests)))
+            handle = AsyncReadHandle(self, cast(Future[list[ReadResult]], None))
+            handle.future = self._driver.submit(self._run_timed_batch, tuple(requests), handle)
+            return handle
 
     def wait_async(self, handle: AsyncReadHandle) -> list[ReadResult]:
         with self._state_lock:

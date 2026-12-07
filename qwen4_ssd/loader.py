@@ -26,9 +26,9 @@ from .config import Qwen4Config
 from .io import BlockReader, open_block_reader
 from .model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, GatedDeltaNet, QuantLinear, Qwen4Model
 from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0, quant_type_from_ggml
+from .residency import DEFAULT_VRAM_RESERVE_BYTES
 from .state import state_vram_bytes
 
-DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
 _ROUTED_EXPERT_SUFFIXES = frozenset({"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
 _FP32_RESIDENT_SUFFIXES = frozenset(
     {
@@ -1074,6 +1074,7 @@ def load_gguf(
     reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
     use_io_uring: bool = True,
     use_triton: bool = True,
+    residency: bool = True,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
     revision: str | None = None,
@@ -1103,6 +1104,7 @@ def load_gguf(
     with torch.device("meta"):
         model = Qwen4Model(config)
     model._from_gguf = True
+    model._default_residency = bool(residency)
     model.vram_backbone_bytes = budget.backbone_bytes
     model.vram_q5_fold_delta_bytes = budget.q5_fold_delta_bytes
 

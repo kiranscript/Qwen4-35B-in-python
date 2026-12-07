@@ -6,7 +6,8 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self
+from functools import partial
+from typing import TYPE_CHECKING, Self, cast
 
 import numpy as np
 import torch
@@ -26,6 +27,7 @@ from .state import DeltaNetState, Qwen4State, SparseAttentionState
 
 if TYPE_CHECKING:
     from .io import BlockReader
+    from .residency import ResidencyManager
 
 _GGML_F32 = 0
 _GGML_F16 = 1
@@ -966,15 +968,35 @@ class MoEBlock(nn.Module):
         self.shared_expert = SharedExpert(config)
         self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         router_logits = self.gate(hidden_states.to(_linear_dtype(self.gate, hidden_states.dtype)))
         router_probs = F.softmax(router_logits, dim=-1, dtype=torch.float32)
         top_weights, top_indices = torch.topk(router_probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True)
-        top_weights = top_weights.to(router_logits.dtype)
+        return top_weights.to(router_logits.dtype), top_indices
 
-        routed_out = self.experts(hidden_states, top_indices, top_weights)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        residency: ResidencyManager | None = None,
+        layer_idx: int | None = None,
+    ) -> torch.Tensor:
+        top_weights, top_indices = self.route(hidden_states)
+
+        if residency is not None and layer_idx is not None and hidden_states.shape[0] == 1:
+            down_qt = self.experts._expert_offsets[0].down_quant_type
+            routed_out = residency.execute_decode(
+                layer_idx,
+                hidden_states,
+                top_indices,
+                top_weights,
+                down_qt,
+                use_triton=self.experts._use_triton,
+            )
+        else:
+            routed_out = self.experts(hidden_states, top_indices, top_weights)
         shared_out = self.shared_expert(hidden_states)
         shared_gate = torch.sigmoid(
             self.shared_expert_gate(hidden_states.to(_linear_dtype(self.shared_expert_gate, hidden_states.dtype)))
@@ -1066,6 +1088,10 @@ class DecoderLayer(nn.Module):
         state: DeltaNetState | SparseAttentionState,
         past_len: int,
         ple_embedding: torch.Tensor | None = None,
+        *,
+        layer_idx: int | None = None,
+        residency: ResidencyManager | None = None,
+        prefetch_fn: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         if self.ple is not None:
             if ple_embedding is None or not isinstance(state, DeltaNetState) or state.ple_conv_state is None:
@@ -1081,10 +1107,13 @@ class DecoderLayer(nn.Module):
             attn_out = self.self_attn(attn_in, cos, sin, state, past_len)
         hidden_states = self.attn_hyper_connection.combine(hidden_states, attn_out, attn_inject)
 
+        if prefetch_fn is not None:
+            prefetch_fn(hidden_states)
+
         mlp_hc = self.mlp_hyper_connection(hidden_states)
         assert isinstance(mlp_hc, tuple)
         mlp_in, mlp_inject = mlp_hc
-        mlp_out = self.mlp(mlp_in)
+        mlp_out = self.mlp(mlp_in, residency=residency, layer_idx=layer_idx)
         return self.mlp_hyper_connection.combine(hidden_states, mlp_out, mlp_inject)
 
 
@@ -1106,6 +1135,7 @@ class Qwen4Model(nn.Module):
         self.expert_offsets: dict[tuple[int, int], ExpertOffset] = {}
         self._block_readers: list[BlockReader] = []
         self._from_gguf = False
+        self._default_residency = True
         self.vram_backbone_bytes = 0
         self.vram_q5_fold_delta_bytes = 0
         self._nvme_bytes_read = 0
@@ -1158,11 +1188,26 @@ class Qwen4Model(nn.Module):
             raise ValueError(f"Layer {layer_idx} is not a configured PLE layer: {sorted(self.ple_tables)}.")
         self.ple_tables[layer_idx].set_weight(weight)
 
+    def _schedule_lookahead(
+        self,
+        next_layer_idx: int,
+        residency: ResidencyManager,
+        post_attn_hidden: torch.Tensor,
+    ) -> None:
+        next_layer = cast(DecoderLayer, self.layers[next_layer_idx])
+        mlp_hc = next_layer.mlp_hyper_connection(post_attn_hidden)
+        assert isinstance(mlp_hc, tuple)
+        next_mlp_in, _ = mlp_hc
+        _, pred_indices = next_layer.mlp.route(next_mlp_in)
+        residency.schedule_prefetch(next_layer_idx, pred_indices[0])
+
     def forward(
         self,
         token_ids: torch.Tensor,
         state: Qwen4State,
         ple_embeddings: dict[int, torch.Tensor] | torch.Tensor | None = None,
+        *,
+        residency: ResidencyManager | None = None,
     ) -> torch.Tensor:
         past_len = state.seq_len
         seq_len = int(token_ids.shape[0])
@@ -1201,7 +1246,13 @@ class Qwen4Model(nn.Module):
         cos, sin = self.rotary_emb(position_ids, dtype=x.dtype)
 
         hidden_states = x.repeat(1, self.config.hc_count)
+        num_layers = len(self.layers)
         for layer_idx, layer in enumerate(self.layers):
+            prefetch_fn = (
+                partial(self._schedule_lookahead, layer_idx + 1, residency)
+                if (seq_len == 1 and residency is not None and residency.prefetch and layer_idx + 1 < num_layers)
+                else None
+            )
             hidden_states = layer(
                 hidden_states,
                 cos,
@@ -1209,6 +1260,9 @@ class Qwen4Model(nn.Module):
                 state.layer_states[layer_idx],
                 past_len,
                 ple_embedding=ple_map.get(layer_idx),
+                layer_idx=layer_idx,
+                residency=residency,
+                prefetch_fn=prefetch_fn,
             )
         reduced = self.hyper_connection_mixer(hidden_states)
         assert isinstance(reduced, torch.Tensor)
