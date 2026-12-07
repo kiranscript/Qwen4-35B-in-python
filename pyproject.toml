@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qwen4-ssd"
+version = "0.1.0"
+description = "NVMe SSD-streamed Qwen4-35B-A3B inference engine in 4 GiB VRAM + 6 GiB RAM"
+requires-python = "==3.12.*"
+dependencies = [
+    "gguf>=0.19.0",
+    "huggingface_hub",
+    "numpy",
+    "tiktoken",
+]
+
+[project.scripts]
+qwen4-ssd = "qwen4_ssd.cli:main"
+
+[dependency-groups]
+cpu = ["torch==2.9.1"]
+cuda = ["torch==2.9.1"]
+parity = ["transformers==5.26.0"]
+test = ["pytest", {include-group = "parity"}]
+dev = ["ruff", "mypy", {include-group = "test"}]
+
+[tool.hatch.build.targets.wheel]
+packages = ["qwen4_ssd"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+default-groups = ["cuda", "dev"]
+conflicts = [[{group = "cpu"}, {group = "cuda"}]]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    {index = "pytorch-cu128", group = "cuda"},
+    {index = "pytorch-cpu", group = "cpu"},
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
