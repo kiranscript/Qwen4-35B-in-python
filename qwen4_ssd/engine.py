@@ -339,8 +339,16 @@ class Engine:
         return tok
 
     @torch.inference_mode()
-    def prefill(self, token_ids: Sequence[int] | torch.Tensor) -> torch.Tensor:
-        """Process a prompt token sequence and return logits of shape ``(T, vocab_size)``."""
+    def prefill(
+        self,
+        token_ids: Sequence[int] | torch.Tensor,
+        *,
+        chunk_size: int = 512,
+        return_last_only: bool = False,
+    ) -> torch.Tensor:
+        """Process a prompt in ``chunk_size`` windows and return logits."""
+        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}.")
         ids, cpu_tokens = self._prepare_prefill_tokens(token_ids)
         seq_len = int(ids.shape[0])
         if self.state.seq_len + seq_len > self.state.max_seq_len:
@@ -348,27 +356,63 @@ class Engine:
                 f"Prefill of {seq_len} tokens at seq_len={self.state.seq_len} "
                 f"exceeds max_seq_len={self.state.max_seq_len}."
             )
-        t0 = time.perf_counter()
-        ple_embeddings: dict[int, torch.Tensor] | None = None
-        next_history: np.ndarray | None = None
-        if self.config.has_ple:
-            assert cpu_tokens is not None
-            if self.state.ple_token_history is None:
-                raise RuntimeError("PLE token history has not been allocated in Qwen4State.")
-            prev_history = self.state.ple_token_history.numpy()
-            ple_embeddings = {
-                layer_idx: table.lookup_prefill(cpu_tokens, prev_history).to(device=self.device, dtype=self.dtype)
-                for layer_idx, table in self.model.ple_tables.items()
-            }
-            ctx_len = self.config.ple_context_len
-            next_history = np.concatenate((prev_history, cpu_tokens))[-ctx_len:] if ctx_len > 0 else prev_history
+        if self.config.has_ple and self.state.ple_token_history is None:
+            raise RuntimeError("PLE token history has not been allocated in Qwen4State.")
 
-        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings, residency=self.residency)
-        if next_history is not None and self.state.ple_token_history is not None:
-            self.state.ple_token_history.copy_(torch.from_numpy(np.ascontiguousarray(next_history)))
+        t0 = time.perf_counter()
+        num_chunks = (seq_len + chunk_size - 1) // chunk_size
+        offload_chunks = (
+            not return_last_only
+            and num_chunks > 1
+            and self.device.type == "cuda"
+            and seq_len * self.config.vocab_size * self.dtype.itemsize > 64 * 1024 * 1024
+        )
+        ctx_len = self.config.ple_context_len
+        prev_history = (
+            self.state.ple_token_history.numpy()
+            if (self.config.has_ple and self.state.ple_token_history is not None)
+            else None
+        )
+        logit_chunks: list[torch.Tensor] = []
+
+        for start in range(0, seq_len, chunk_size):
+            end = min(start + chunk_size, seq_len)
+            chunk_ids = ids[start:end]
+            is_last_chunk = end == seq_len
+
+            ple_embeddings: dict[int, torch.Tensor] | None = None
+            next_history: np.ndarray | None = None
+            if self.config.has_ple:
+                assert cpu_tokens is not None and prev_history is not None
+                chunk_cpu = cpu_tokens[start:end]
+                ple_embeddings = {
+                    layer_idx: table.lookup_prefill(chunk_cpu, prev_history).to(device=self.device, dtype=self.dtype)
+                    for layer_idx, table in self.model.ple_tables.items()
+                }
+                next_history = np.concatenate((prev_history, chunk_cpu))[-ctx_len:] if ctx_len > 0 else prev_history
+
+            need_logits = (not return_last_only) or is_last_chunk
+            chunk_logits = self.model(
+                chunk_ids,
+                self.state,
+                ple_embeddings=ple_embeddings,
+                residency=self.residency,
+                return_last_only=return_last_only,
+                compute_logits=need_logits,
+                offload_logits_to_cpu=offload_chunks,
+            )
+            if next_history is not None and self.state.ple_token_history is not None:
+                next_contig = np.ascontiguousarray(next_history)
+                self.state.ple_token_history.copy_(torch.from_numpy(next_contig))
+                prev_history = next_contig
+            if need_logits:
+                logit_chunks.append(chunk_logits)
+
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         self._stats.prefill_seconds += time.perf_counter() - t0
         self._stats.prefill_tokens += seq_len
-        return logits
+        return logit_chunks[0] if len(logit_chunks) == 1 else torch.cat(logit_chunks, dim=0)
 
     @torch.inference_mode()
     def decode_step(self, token_id: int | torch.Tensor) -> torch.Tensor:

@@ -649,6 +649,8 @@ def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
     ):
         ref_pre = ref_engine.prefill(prompt)
         fast_pre = fast_engine.prefill(prompt)
+        prefill_lookups = fast_engine.stats().total_expert_lookups
+        assert prefill_lookups > 0
 
         ref_logits_list = [ref_pre]
         fast_logits_list = [fast_pre]
@@ -670,8 +672,8 @@ def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
         assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 1e-2
 
         st = fast_engine.stats()
-        expected_lookups = decode_steps * cfg.num_hidden_layers * cfg.num_experts_per_tok
-        assert st.total_expert_lookups == expected_lookups
+        expected_decode_lookups = decode_steps * cfg.num_hidden_layers * cfg.num_experts_per_tok
+        assert st.total_expert_lookups - prefill_lookups == expected_decode_lookups
         assert st.vram_hit_rate + st.ram_hit_rate + st.nvme_miss_rate == pytest.approx(1.0)
         assert st.prefetch_issued == 0
         assert st.prefetch_hits == 0
@@ -773,6 +775,8 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
 
         ref_pre = ref_engine.prefill(prompt)
         fast_pre = fast_engine.prefill(prompt)
+        prefill_lookups = fast_engine.stats().total_expert_lookups
+        assert prefill_lookups > 0
         async_sizes.clear()
 
         ref_logits_list = [ref_pre]
@@ -799,7 +803,8 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
         assert 1 <= reader.max_inflight_observed <= 8
 
         st = fast_engine.stats()
-        assert st.total_expert_lookups == decode_steps * cfg.num_hidden_layers * cfg.num_experts_per_tok
+        expected_decode_lookups = decode_steps * cfg.num_hidden_layers * cfg.num_experts_per_tok
+        assert st.total_expert_lookups - prefill_lookups == expected_decode_lookups
         assert st.prefetch_issued > 0
         assert 0.0 <= st.prefetch_hit_rate <= 1.0
         assert st.prefetch_hit_rate == pytest.approx(st.prefetch_hits / st.prefetch_issued)
