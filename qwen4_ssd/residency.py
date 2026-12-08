@@ -38,26 +38,40 @@ class _PendingPrefetch:
     total_bytes: int
 
 
-def available_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
-    """Return Linux ``MemAvailable`` bytes from ``/proc/meminfo`` (or ``MemFree`` fallback)."""
+def _read_meminfo_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> tuple[int, int]:
+    """Return ``(avail_bytes, total_bytes)`` parsed from Linux ``/proc/meminfo``."""
     mem_avail_kb: int | None = None
     mem_free_kb: int | None = None
+    mem_total_kb = 0
     try:
         text = Path(proc_meminfo).read_text(encoding="utf-8")
     except OSError:
-        return 0
+        return 0, 0
     for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_total_kb = int(parts[1])
+        elif line.startswith("MemAvailable:"):
             parts = line.split()
             if len(parts) >= 2 and parts[1].isdigit():
                 mem_avail_kb = int(parts[1])
-                break
         elif line.startswith("MemFree:") and mem_free_kb is None:
             parts = line.split()
             if len(parts) >= 2 and parts[1].isdigit():
                 mem_free_kb = int(parts[1])
     chosen_kb = mem_avail_kb if mem_avail_kb is not None else (mem_free_kb or 0)
-    return chosen_kb * 1024
+    return chosen_kb * 1024, mem_total_kb * 1024
+
+
+def available_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
+    """Return Linux ``MemAvailable`` bytes from ``/proc/meminfo`` (or ``MemFree`` fallback)."""
+    return _read_meminfo_bytes(proc_meminfo)[0]
+
+
+def total_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
+    """Return Linux ``MemTotal`` bytes from ``/proc/meminfo``."""
+    return _read_meminfo_bytes(proc_meminfo)[1]
 
 
 def _validate_cache_mb(name: str, val: float | None) -> None:
@@ -220,6 +234,10 @@ class ResidencyManager:
         else:
             avail_ram = available_host_ram_bytes() if ram_budget_bytes is None else ram_budget_bytes
             usable_ram = max(0, avail_ram - ram_reserve_bytes - bounce_bytes)
+            if ram_budget_bytes is None:
+                total_ram = total_host_ram_bytes()
+                if total_ram > 0:
+                    usable_ram = min(usable_ram, total_ram // 4)
             self.ram_slots = min(total_experts, usable_ram // slot_bytes)
 
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
