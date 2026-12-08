@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -1574,3 +1575,43 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
 
 
 
+
+
+def test_llama_bench_cells_run_separately_and_keep_finished_cells(tmp_path: Path) -> None:
+    from qwen4_ssd.benchmark import run_llama_bench_cells, tuned_llama_bench_command
+
+    fake = tmp_path / "llama-bench"
+    fake.write_text(
+        f"""#!{sys.executable}
+import json, sys, time
+arg = lambda flag: int(sys.argv[sys.argv.index(flag) + 1])
+if arg("-d") == 4096:
+    time.sleep(30)
+print(json.dumps([{{"n_prompt": arg("-p"), "n_gen": arg("-n"), "n_depth": arg("-d"), "avg_ts": 5.0}}]))
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    result = run_llama_bench_cells(
+        "llama-tuned", tuned_llama_bench_command(fake, tmp_path / "m.gguf", repetitions=1), timeout_s=3.0
+    )
+    assert result["status"] == "timeout"
+    assert result["cell_status"] == {"pp512_d0": "ok", "tg128_d0": "ok", "tg128_d4096": "timeout"}
+    assert sorted(result["cells"]) == ["pp512_d0", "tg128_d0"]
+    assert result["cells"]["tg128_d0"]["median_tok_s"] == 5.0
+
+
+def test_cgroup_memory_max_reports_the_tightest_ancestor_limit(tmp_path: Path) -> None:
+    from qwen4_ssd.benchmark import cgroup_memory_max_bytes
+
+    leaf = tmp_path / "fs" / "user.slice" / "run.scope"
+    leaf.mkdir(parents=True)
+    (leaf / "memory.max").write_text("3758096384\n", encoding="utf-8")
+    (leaf.parent / "memory.max").write_text("max\n", encoding="utf-8")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/run.scope\n", encoding="utf-8")
+
+    assert cgroup_memory_max_bytes(proc, tmp_path / "fs") == 3758096384
+    (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+    assert cgroup_memory_max_bytes(proc, tmp_path / "fs") is None
