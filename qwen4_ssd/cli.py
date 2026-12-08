@@ -122,20 +122,29 @@ def _benchmark_backend(
     }
 
 
+# Measured with ``qwen4-ssd benchmark`` on an RTX 3050 Laptop (4 GB): experts read per token and per
+# 512-token prompt, and the time per token and per prompt that is not spent waiting for the SSD.
+_WARM_HIT_RATE = 0.80
+_PP512_EXPERT_READS = 4_700
+_DECODE_COMPUTE_S = 0.360
+_PP512_COMPUTE_S = 7.9
+
+
 def predict_qwen4_q4_0_tok_s(expert_gb_s: float, ple_mean_ms: float) -> dict[str, Any]:
-    """Predict Qwen4-35B-A3B Q4_0 decode and Conveyor prefill tok/s from NVMe probe metrics."""
+    """Predict Qwen4-35B-A3B Q4_0 decode and Conveyor prefill tok/s from NVMe probe metrics.
+
+    The SSD time comes from the probe. The compute time is fixed at what the reference GPU measured.
+    """
     bw_bps = max(expert_gb_s, 1e-6) * 1e9
     ple_s = max(ple_mean_ms, 0.0) / 1000.0
-    gpu_decode_floor_s = 0.020
-    gpu_pp512_floor_s = 0.500
 
     cold_bytes = 320.0 * _AVG_EXPERT_BYTES  # 40 layers x 8 experts/token
-    warm_bytes = 128.0 * _AVG_EXPERT_BYTES  # 60% VRAM bank + RAM tier hit rate (40% SSD miss)
-    pp512_bytes = 10_240.0 * _AVG_EXPERT_BYTES  # 40 layers x 256 experts streamed once/chunk
+    warm_bytes = cold_bytes * (1.0 - _WARM_HIT_RATE)
+    pp512_bytes = _PP512_EXPERT_READS * _AVG_EXPERT_BYTES
 
-    decode_cold_tok_s = 1.0 / (cold_bytes / bw_bps + ple_s + gpu_decode_floor_s)
-    decode_warm_tok_s = 1.0 / (warm_bytes / bw_bps + ple_s + gpu_decode_floor_s)
-    prefill_pp512_tok_s = 512.0 / (pp512_bytes / bw_bps + 512.0 * ple_s + gpu_pp512_floor_s)
+    decode_cold_tok_s = 1.0 / (cold_bytes / bw_bps + ple_s + _DECODE_COMPUTE_S)
+    decode_warm_tok_s = 1.0 / (warm_bytes / bw_bps + ple_s + _DECODE_COMPUTE_S)
+    prefill_pp512_tok_s = 512.0 / (pp512_bytes / bw_bps + 512.0 * ple_s + _PP512_COMPUTE_S)
     return {
         "decode_cold_tok_s": round(decode_cold_tok_s, 2),
         "decode_warm_tok_s": round(decode_warm_tok_s, 2),
@@ -143,9 +152,10 @@ def predict_qwen4_q4_0_tok_s(expert_gb_s: float, ple_mean_ms: float) -> dict[str
         "assumptions": {
             "avg_expert_bytes": int(_AVG_EXPERT_BYTES),
             "decode_cold_miss_experts_per_tok": 320,
-            "decode_warm_hit_rate": 0.60,
-            "gpu_decode_floor_ms": 20.0,
-            "gpu_pp512_floor_ms": 500.0,
+            "decode_warm_hit_rate": _WARM_HIT_RATE,
+            "pp512_expert_reads": _PP512_EXPERT_READS,
+            "decode_compute_ms": _DECODE_COMPUTE_S * 1000.0,
+            "pp512_compute_ms": _PP512_COMPUTE_S * 1000.0,
         },
     }
 
@@ -231,9 +241,10 @@ def _format_bench_table(report: dict[str, Any]) -> str:
             "-" * 78,
             f"Predicted Qwen4-35B-A3B Q4_0 ({pred['backend']}):",
             f"  Decode cold (0% cache):      {pred['decode_cold_tok_s']:.2f} tok/s",
-            f"  Decode warm (60% hit rate):  {pred['decode_warm_tok_s']:.2f} tok/s",
+            f"  Decode warm (80% hit rate):  {pred['decode_warm_tok_s']:.2f} tok/s",
             f"  Prefill (pp512 Conveyor):    {pred['prefill_pp512_tok_s']:.2f} tok/s",
-            "  Assumptions: 320 experts/tok cold, 128 warm (60% hit), 20ms decode / 500ms pp512 GPU floor.",
+            "  Assumptions: 320 experts/tok cold, 64 warm (80% hit); compute time as measured on an RTX 3050",
+            "  Laptop (360 ms per decoded token, 7.9 s per 512-token prompt). Other GPUs will differ.",
         ]
     )
     return "\n".join(lines)
@@ -639,7 +650,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--llama-cpp-dir",
         type=Path,
         default=None,
-        help="Path to local CUDA llama.cpp checkout (default: /home/kiran/opt/llama.cpp).",
+        help="Path to local CUDA llama.cpp checkout (default: ~/opt/llama.cpp).",
     )
     bench.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     bench.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")

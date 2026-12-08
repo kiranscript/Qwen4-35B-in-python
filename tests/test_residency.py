@@ -1067,3 +1067,98 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
             assert float((pre_cold - pre_warm).abs().max().item()) <= 1e-6
             for mgr_i in (mgr_cold, mgr_02, mgr_13, mgr_all, mgr_split, mgr_warm):
                 mgr_i.close()
+
+
+def test_lfu_ram_hit_stays_evictable_when_an_earlier_route_needs_a_ram_slot(tmp_path: Path) -> None:
+    from qwen4_ssd.residency import ResidencyManager
+
+    cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
+    exp_path = tmp_path / "ram_heap.bin"
+    offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=4242)
+    slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+    one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
+    x = torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(1)) * 0.5
+
+    with open_block_reader(exp_path, use_io_uring=False) as reader:
+        mgr = ResidencyManager(
+            cfg, offsets, reader, device="cpu", vram_cache_mb=one_slot_mb, ram_cache_mb=one_slot_mb, prefetch=False
+        )
+        for _ in range(5):  # expert 0 becomes the hot VRAM resident
+            mgr.execute_decode(0, x, torch.tensor([[0]]), torch.ones((1, 1)), QuantType.Q4_1, use_triton=False)
+        mgr.execute_decode(0, x, torch.tensor([[1]]), torch.ones((1, 1)), QuantType.Q4_1, use_triton=False)
+
+        # NVMe miss 2 is routed before RAM hit 1 and asks for the only RAM slot.
+        ids, weights = torch.tensor([[2, 1]]), torch.tensor([[0.6, 0.4]])
+        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1, use_triton=False)
+        torch.testing.assert_close(out, ref_moe(x, ref_experts[0], ids, weights).to(x.dtype), rtol=0, atol=1e-2)
+        assert mgr.ram_hits == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs asynchronous host-to-GPU copies")
+@pytest.mark.parametrize("use_triton", [True, False])
+def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
+    tmp_path: Path, use_triton: bool
+) -> None:
+    from qwen4_ssd.residency import ResidencyManager
+
+    cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
+    exp_path = tmp_path / "ram_race.bin"
+    offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=5151)
+    slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+    one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
+    x = (torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(2)) * 0.5).cuda()
+    ref_l0 = [(g.to("cuda"), u.to("cuda"), d.to("cuda")) for g, u, d in ref_experts[0]]
+
+    with open_block_reader(exp_path, use_io_uring=False) as reader:
+        # No VRAM bank and one LRU RAM slot: routing [1, 2] reads expert 1 from the slot that expert 2 then takes.
+        mgr = ResidencyManager(
+            cfg,
+            offsets,
+            reader,
+            device="cuda",
+            vram_cache_mb=0.0,
+            ram_cache_mb=one_slot_mb,
+            cache_policy="lru",
+            prefetch=False,
+        )
+        one = torch.ones((1, 1), device="cuda")
+        mgr.execute_decode(0, x, torch.tensor([[1]], device="cuda"), one, QuantType.Q4_1, use_triton=use_triton)
+        ids = torch.tensor([[1, 2]])
+        weights = torch.tensor([[0.6, 0.4]])
+        torch.cuda.synchronize()
+        torch.cuda._sleep(500_000_000)  # hold the GPU so the host runs far ahead of the copy
+        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        expected = ref_moe(x, ref_l0, ids.cuda(), weights.cuda()).to(x.dtype)
+        torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
+        mgr.close()
+
+
+@pytest.mark.parametrize(
+    ("host_gib", "cgroup_max", "expected_budget_bytes"),
+    [
+        (64, None, 6 * 1024**3 // 4),  # a big host still sizes the RAM tier for the 6 GiB envelope
+        (64, 3 * 1024**3, 3 * 1024**3 // 4),  # a tighter cgroup limit wins
+        (4, None, 4 * 1024**3 // 4),  # a small host uses its own size
+    ],
+)
+def test_default_ram_tier_is_sized_inside_the_memory_envelope_and_cgroup_limit(
+    host_gib: int, cgroup_max: int | None, expected_budget_bytes: int
+) -> None:
+    from qwen4_ssd.residency import default_ram_tier_budget_bytes
+
+    budget = default_ram_tier_budget_bytes(
+        available_bytes=host_gib * 1024**3,
+        total_bytes=host_gib * 1024**3,
+        cgroup_max_bytes=cgroup_max,
+        overhead_bytes=0,
+    )
+    assert budget == expected_budget_bytes
+
+
+def test_default_ram_tier_leaves_the_reserve_free() -> None:
+    from qwen4_ssd.residency import default_ram_tier_budget_bytes
+
+    gib = 1024**3
+    args = {"total_bytes": 8 * gib, "cgroup_max_bytes": None, "overhead_bytes": 2 * gib}
+    assert default_ram_tier_budget_bytes(available_bytes=gib, **args) == 0
+    assert default_ram_tier_budget_bytes(available_bytes=5 * gib // 2, **args) == gib // 2

@@ -31,12 +31,13 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from .loader import PINNED_Q4_0_GGUF, resolve_gguf_path
+from .residency import cgroup_memory_max_bytes
 
 if TYPE_CHECKING:
     from .engine import Engine, EngineStats
     from .state import Qwen4State
 
-DEFAULT_LLAMA_CPP_DIR = Path("/home/kiran/opt/llama.cpp")
+DEFAULT_LLAMA_CPP_DIR = Path("~/opt/llama.cpp")
 MEMORY_ENVELOPE_VRAM_BYTES = 4 * 1024**3
 MEMORY_ENVELOPE_RAM_BYTES = 6 * 1024**3
 TIER2_MIN_COSINE_SIMILARITY = 0.995
@@ -623,50 +624,90 @@ def find_llama_cpp_paths(
     )
 
 
-def compile_llama_logits(paths: LlamaCppPaths, *, cache_dir: Path | None = None) -> Path:
-    """Compile the embedded ``llama-logits`` helper atomically into ``~/.cache/qwen4_ssd/``."""
+def _compile_llama_tool(
+    paths: LlamaCppPaths,
+    name: str,
+    source: str,
+    *,
+    libs: Sequence[str],
+    extra_sources: Sequence[Path] = (),
+    extra_includes: Sequence[Path] = (),
+    cache_dir: Path | None = None,
+) -> Path:
+    """Compile a helper against the local ``llama.cpp`` build, atomically, into ``~/.cache/qwen4_ssd/``."""
     target_cache = (_cache_dir() if cache_dir is None else Path(cache_dir)).expanduser()
-    key = hashlib.sha256(f"{LLAMA_LOGITS_CPP}\n{paths.bin_dir}".encode()).hexdigest()[:16]
-    bin_path = target_cache / f"llama_logits_{platform.machine()}_{key}"
+    key = hashlib.sha256(f"{source}\n{paths.bin_dir}".encode()).hexdigest()[:16]
+    bin_path = target_cache / f"{name}_{platform.machine()}_{key}"
     if bin_path.is_file() and os.access(bin_path, os.X_OK):
         return bin_path
 
     target_cache.mkdir(parents=True, exist_ok=True)
     unique = f"{os.getpid()}.{uuid.uuid4().hex}"
-    tmp_cpp = target_cache / f".llama_logits_{unique}.cpp"
+    tmp_cpp = target_cache / f".{name}_{unique}.cpp"
     tmp_bin = target_cache / f".{bin_path.name}.{unique}.tmp"
     try:
-        tmp_cpp.write_text(LLAMA_LOGITS_CPP, encoding="utf-8")
-        compile_cmd = [
-            "g++",
-            "-std=c++17",
-            "-O2",
-            f"-I{paths.include_dir}",
-            f"-I{paths.ggml_include_dir}",
-            str(tmp_cpp),
-            f"-L{paths.bin_dir}",
-            f"-Wl,-rpath,{paths.bin_dir}",
-        ]
+        tmp_cpp.write_text(source, encoding="utf-8")
+        compile_cmd = ["g++", "-std=c++17", "-O2", "-DNDEBUG"]
+        compile_cmd.extend(f"-I{d}" for d in (paths.include_dir, paths.ggml_include_dir, *extra_includes))
+        compile_cmd.extend([str(tmp_cpp), *(str(src) for src in extra_sources)])
+        compile_cmd.extend([f"-L{paths.bin_dir}", f"-Wl,-rpath,{paths.bin_dir}"])
         for nvidia_dir in _discover_nvidia_lib_dirs():
             compile_cmd.append(f"-Wl,-rpath,{nvidia_dir}")
             compile_cmd.append(f"-Wl,-rpath-link,{nvidia_dir}")
-        compile_cmd.extend(["-lllama", "-lggml"])
+        compile_cmd.extend(f"-l{lib}" for lib in libs)
         if (paths.bin_dir / "libggml-base.so").is_file():
             compile_cmd.append("-lggml-base")
         compile_cmd.extend(["-o", str(tmp_bin)])
-        subprocess.run(
-            compile_cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        subprocess.run(compile_cmd, capture_output=True, text=True, check=True)
         os.replace(tmp_bin, bin_path)
     except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"g++ failed compiling llama-logits: {exc.stderr.strip()}") from exc
+        raise RuntimeError(f"g++ failed compiling {name}: {exc.stderr.strip()[-2000:]}") from exc
     finally:
         tmp_cpp.unlink(missing_ok=True)
         tmp_bin.unlink(missing_ok=True)
     return bin_path
+
+
+def compile_llama_logits(paths: LlamaCppPaths, *, cache_dir: Path | None = None) -> Path:
+    """Compile the embedded ``llama-logits`` helper."""
+    return _compile_llama_tool(
+        paths, "llama_logits", LLAMA_LOGITS_CPP, libs=("llama", "ggml"), cache_dir=cache_dir
+    )
+
+
+_LLAMA_BENCH_ANCHOR = "llama_model_params mparams = llama_model_default_params();\n"
+_LLAMA_BENCH_PRE_OVERRIDE = """
+        // The Pinned GGUF names a pre-tokenizer this build does not know. llama-bench only feeds token IDs.
+        static llama_model_kv_override pre_override[2] = {};
+        pre_override[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+        snprintf(pre_override[0].key, sizeof(pre_override[0].key), "%s", "tokenizer.ggml.pre");
+        snprintf(pre_override[0].val_str, sizeof(pre_override[0].val_str), "%s", "qwen35");
+        mparams.kv_overrides = pre_override;
+"""
+
+
+def compile_llama_bench(paths: LlamaCppPaths, *, cache_dir: Path | None = None) -> Path:
+    """Return a ``llama-bench`` that can load the Pinned GGUF.
+
+    Builds the local ``llama-bench`` source with one added ``tokenizer.ggml.pre`` override.
+    Returns the stock binary when the build tree has no patchable source.
+    """
+    tool_dir = paths.root_dir / "tools" / "llama-bench"
+    source_path = tool_dir / "llama-bench.cpp"
+    if not source_path.is_file() or not (paths.bin_dir / "libllama-common.so").is_file():
+        return paths.llama_bench
+    source = source_path.read_text(encoding="utf-8")
+    if source.count(_LLAMA_BENCH_ANCHOR) != 1 or "tokenizer.ggml.pre" in source:
+        return paths.llama_bench
+    return _compile_llama_tool(
+        paths,
+        "llama_bench",
+        source.replace(_LLAMA_BENCH_ANCHOR, _LLAMA_BENCH_ANCHOR + _LLAMA_BENCH_PRE_OVERRIDE),
+        libs=("llama-common", "llama", "ggml"),
+        extra_sources=(tool_dir / "main.cpp",),
+        extra_includes=(paths.root_dir / "common", paths.root_dir / "vendor", tool_dir),
+        cache_dir=cache_dir,
+    )
 
 
 def _as_2d_logits(logits: Any) -> np.ndarray:
@@ -1126,6 +1167,11 @@ def tuned_llama_bench_command(
     ]
 
 
+# (cell id, llama-bench -p, -n, -d): the cells reported side by side with qwen4-ssd.
+LLAMA_BENCH_CELLS = (("pp512_d0", 512, 0, 0), ("tg128_d0", 0, 128, 0), ("tg128_d4096", 0, 128, 4096))
+LLAMA_BENCH_CELL_TIMEOUT_S = 1800.0
+
+
 def detect_magnitude_binary() -> Path | None:
     """Return path to optional ``magnitude`` binary if installed on PATH."""
     found = shutil.which("magnitude")
@@ -1397,6 +1443,68 @@ def run_competitor_benchmark(
     }
 
 
+def _drop_page_cache(path: Path) -> None:
+    """Evict a file from the page cache so an mmap reader is charged for its pages under its own cap."""
+    if not path.is_file():
+        return
+    with path.open("rb") as handle:
+        os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def ac_power_online(power_root: Path = Path("/sys/class/power_supply")) -> bool | None:
+    """Return whether mains power is connected, or ``None`` when the host exposes no mains supply."""
+    states: list[bool] = []
+    for supply in power_root.glob("*"):
+        try:
+            if (supply / "type").read_text(encoding="utf-8").strip() == "Mains":
+                states.append((supply / "online").read_text(encoding="utf-8").strip() == "1")
+        except OSError:
+            continue
+    return any(states) if states else None
+
+
+def run_llama_bench_cells(
+    name: str,
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = LLAMA_BENCH_CELL_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Run one ``llama-bench`` process per cell so a slow or failed cell cannot erase the others.
+
+    The overall ``status`` is ``ok`` only when every cell finished. An ``oom``, ``refused`` or
+    ``error`` result at load time skips the remaining cells, which would fail the same way.
+    """
+    runs: dict[str, dict[str, Any]] = {}
+    for cell_id, n_prompt, n_gen, n_depth in LLAMA_BENCH_CELLS:
+        cmd = list(command)
+        for flag, value in (("-p", n_prompt), ("-n", n_gen), ("-d", n_depth)):
+            cmd[cmd.index(flag) + 1] = str(value)
+        _log_stage(f"running {name} cell {cell_id}...")
+        _drop_page_cache(Path(cmd[cmd.index("-m") + 1]))
+        run = run_competitor_benchmark(name, cmd, env=env, monitor_gpu=True, timeout_s=timeout_s)
+        _log_stage(f"{name} cell {cell_id}: {run['status']} in {run['elapsed_seconds']}s")
+        runs[cell_id] = run
+        if run["status"] in ("oom", "refused", "error"):
+            break
+
+    failed = [run for run in runs.values() if run["status"] != "ok"]
+    merged = dict(failed[0] if failed else next(iter(runs.values())))
+    cells: dict[str, Any] = {}
+    for cell_id, run in runs.items():
+        if cell_id in run["cells"]:
+            cells[cell_id] = run["cells"][cell_id]
+    for key in ("peak_vram_bytes", "peak_vram_mib", "peak_rss_bytes", "peak_rss_mib"):
+        merged[key] = max(run[key] for run in runs.values())
+    merged.update(
+        cells=cells,
+        cell_status={cell_id: run["status"] for cell_id, run in runs.items()},
+        elapsed_seconds=round(sum(run["elapsed_seconds"] for run in runs.values()), 3),
+        within_envelope=all(run["within_envelope"] for run in runs.values()),
+    )
+    return merged
+
+
 def run_magnitude_benchmark(
     model_path: str | Path,
     *,
@@ -1552,7 +1660,8 @@ def _compute_comparisons(
             ("magnitude", "magnitude"),
         ):
             comp = competitors.get(comp_key, {})
-            if comp.get("status") == "ok" and comp.get("within_envelope", True):
+            cell_ok = comp.get("cell_status", {}).get(comp_cell, comp.get("status")) == "ok"
+            if cell_ok and comp.get("within_envelope", True):
                 c_rate = comp.get("cells", {}).get(comp_cell, {}).get("median_tok_s")
             else:
                 c_rate = None
@@ -1584,6 +1693,8 @@ def build_benchmark_report(
             "max_vram_bytes": MEMORY_ENVELOPE_VRAM_BYTES,
             "max_rss_bytes": MEMORY_ENVELOPE_RAM_BYTES,
         },
+        # Every engine and competitor process runs inside this cgroup, so they share this host-memory cap.
+        "cgroup_memory_max_bytes": cgroup_memory_max_bytes(),
         "model": dict(model_info),
         "parity": {
             "tier2": dict(tier2_parity),
@@ -1609,9 +1720,15 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
     t2m = t2.get("metrics", {})
     t3m = t3.get("metrics", {})
     t3env = t3.get("memory_envelope", {})
+    cap = report.get("cgroup_memory_max_bytes")
+    cap_text = f"{cap / 1024**2:.0f} MiB" if cap else "none"
+    power = report.get("ac_power", {}).values()
+    power_text = "BATTERY (timings understate speed)" if False in power else "mains" if True in power else "unknown"
 
     lines = [
         f"qwen4-ssd benchmark ({report.get('model', {}).get('path', 'unknown')})",
+        f"Host memory cap (cgroup memory.max, all engines): {cap_text}",
+        f"Power: {power_text}",
         "",
         "Parity Gates:",
         (
@@ -1728,9 +1845,12 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
                 )
             else:
                 reason = cdata.get("envelope_breach_reason") or cdata.get("stderr_excerpt") or ""
+                finished = "".join(
+                    f"{cid}={crow['median_tok_s']:.2f} tok/s, " for cid, crow in cdata.get("cells", {}).items()
+                )
                 lines.append(
                     f"  {cname:<16} status={status} | peak_vram={cdata.get('peak_vram_mib', 0.0):.1f} MiB | "
-                    f"peak_rss={cdata.get('peak_rss_mib', 0.0):.1f} MiB | {reason[:120]}"
+                    f"peak_rss={cdata.get('peak_rss_mib', 0.0):.1f} MiB | {finished}{reason[-120:]}"
                 )
     return "\n".join(lines)
 
@@ -3819,6 +3939,9 @@ def run_benchmark(
     if tier3_depth <= 0:
         raise ValueError(f"--tier3-depth must be positive, got {tier3_depth}.")
 
+    ac_at_start = ac_power_online()
+    if ac_at_start is False and not parity_only:
+        _log_stage("WARNING: running on battery; timed results will understate this machine's speed.")
     t_v0 = time.perf_counter()
     _log_stage("verifying GGUF and locating local CUDA llama.cpp...")
     resolved_model = resolve_gguf_path(model, expected_sha256=sha256, verify=not no_verify)
@@ -3957,18 +4080,16 @@ def run_benchmark(
                 competitors: dict[str, Any] = {}
                 if run_competitors:
                     llama_env = llama_subprocess_env(llama_paths.bin_dir)
-                    competitors["llama-baseline"] = run_competitor_benchmark(
-                        "llama-baseline",
-                        baseline_llama_bench_command(llama_paths.llama_bench, resolved_model, repetitions=reps),
-                        env=llama_env,
-                        monitor_gpu=True,
-                    )
-                    competitors["llama-tuned"] = run_competitor_benchmark(
-                        "llama-tuned",
-                        tuned_llama_bench_command(llama_paths.llama_bench, resolved_model, repetitions=reps),
-                        env=llama_env,
-                        monitor_gpu=True,
-                    )
+                    llama_bench_bin = compile_llama_bench(llama_paths)
+                    for comp_name, build_command in (
+                        ("llama-baseline", baseline_llama_bench_command),
+                        ("llama-tuned", tuned_llama_bench_command),
+                    ):
+                        competitors[comp_name] = run_llama_bench_cells(
+                            comp_name,
+                            build_command(llama_bench_bin, resolved_model, repetitions=reps),
+                            env=llama_env,
+                        )
                     competitors["magnitude"] = run_magnitude_benchmark(resolved_model, repetitions=reps)
 
                 report = build_benchmark_report(
@@ -3981,6 +4102,7 @@ def run_benchmark(
                     parity_only=False,
                 )
 
+            report["ac_power"] = {"at_start": ac_at_start, "at_end": ac_power_online()}
             if persistent_out is not None:
                 (persistent_out / "benchmark-report.json").write_text(
                     json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"

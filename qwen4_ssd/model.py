@@ -599,6 +599,7 @@ class GatedDeltaNet(nn.Module):
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.v_per_k = config.linear_v_per_k
         self.ssm_out_gguf_v_order = ssm_out_gguf_v_order
+        self.use_triton = True
 
         self.in_proj_qkv = nn.Linear(config.hidden_size, self.conv_dim, bias=False)
         self.in_proj_z = nn.Linear(config.hidden_size, self.value_dim, bias=False)
@@ -652,15 +653,21 @@ class GatedDeltaNet(nn.Module):
         k_f = _l2_norm(k.float(), eps=1e-6)
         v_f = v.float()
 
-        recurrent = state.recurrent_state
-        core_out = torch.empty_like(v_f)
-        for t in range(seq_len):
-            q_t, k_t, v_t = q_f[t], k_f[t], v_f[t]
-            recurrent = recurrent * g[t].exp().unsqueeze(-1).unsqueeze(-1)
-            kv_mem = (recurrent * k_t.unsqueeze(-1)).sum(dim=-2)
-            delta = (v_t - kv_mem) * beta[t].unsqueeze(-1)
-            recurrent = recurrent + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-            core_out[t] = (recurrent * q_t.unsqueeze(-1)).sum(dim=-2)
+        if q_f.is_cuda and self.use_triton:
+            from .kernels import triton_deltanet_scan
+
+            recurrent = state.recurrent_state.float().contiguous()
+            core_out = triton_deltanet_scan(q_f, k_f, v_f, g, beta, recurrent)
+        else:
+            recurrent = state.recurrent_state
+            core_out = torch.empty_like(v_f)
+            for t in range(seq_len):
+                q_t, k_t, v_t = q_f[t], k_f[t], v_f[t]
+                recurrent = recurrent * g[t].exp().unsqueeze(-1).unsqueeze(-1)
+                kv_mem = (recurrent * k_t.unsqueeze(-1)).sum(dim=-2)
+                delta = (v_t - kv_mem) * beta[t].unsqueeze(-1)
+                recurrent = recurrent + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+                core_out[t] = (recurrent * q_t.unsqueeze(-1)).sum(dim=-2)
         state.recurrent_state.copy_(recurrent)
 
         normed = self.norm(

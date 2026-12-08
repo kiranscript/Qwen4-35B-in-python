@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
 DEFAULT_RAM_RESERVE_BYTES = int(1.2 * 1024**3)
+HOST_RAM_ENVELOPE_BYTES = 6 * 1024**3
 _VALID_CACHE_POLICIES = frozenset({"lfu", "lru"})
 
 ExpertKey = tuple[int, int]
@@ -72,6 +73,45 @@ def available_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
 def total_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
     """Return Linux ``MemTotal`` bytes from ``/proc/meminfo``."""
     return _read_meminfo_bytes(proc_meminfo)[1]
+
+
+def cgroup_memory_max_bytes(
+    proc_cgroup: Path = Path("/proc/self/cgroup"), cgroup_root: Path = Path("/sys/fs/cgroup")
+) -> int | None:
+    """Return the tightest cgroup v2 ``memory.max`` that applies to this process, or ``None``."""
+    try:
+        lines = proc_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    relative = next((line[3:].strip("/") for line in lines if line.startswith("0::")), None)
+    if relative is None:
+        return None
+    node = cgroup_root / relative
+    limits: list[int] = []
+    while node != cgroup_root and node != node.parent:
+        try:
+            raw = (node / "memory.max").read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = "max"
+        if raw != "max":
+            limits.append(int(raw))
+        node = node.parent
+    return min(limits) if limits else None
+
+
+def default_ram_tier_budget_bytes(
+    *, available_bytes: int, total_bytes: int, cgroup_max_bytes: int | None, overhead_bytes: int
+) -> int:
+    """Return the automatic RAM tier size in bytes.
+
+    At most a quarter of the smallest of host RAM, the 6 GiB Memory envelope and the cgroup limit,
+    and never more than what is available after ``overhead_bytes`` (reserve plus bounce buffers).
+    """
+    budget = max(0, available_bytes - overhead_bytes)
+    if total_bytes > 0:
+        ceiling = min(x for x in (total_bytes, HOST_RAM_ENVELOPE_BYTES, cgroup_max_bytes) if x is not None)
+        budget = min(budget, ceiling // 4)
+    return budget
 
 
 def _validate_cache_mb(name: str, val: float | None) -> None:
@@ -232,12 +272,15 @@ class ResidencyManager:
         if ram_cache_mb is not None:
             self.ram_slots = min(total_experts, int(ram_cache_mb * 1024 * 1024) // slot_bytes)
         else:
-            avail_ram = available_host_ram_bytes() if ram_budget_bytes is None else ram_budget_bytes
-            usable_ram = max(0, avail_ram - ram_reserve_bytes - bounce_bytes)
             if ram_budget_bytes is None:
-                total_ram = total_host_ram_bytes()
-                if total_ram > 0:
-                    usable_ram = min(usable_ram, total_ram // 4)
+                usable_ram = default_ram_tier_budget_bytes(
+                    available_bytes=available_host_ram_bytes(),
+                    total_bytes=total_host_ram_bytes(),
+                    cgroup_max_bytes=cgroup_memory_max_bytes(),
+                    overhead_bytes=ram_reserve_bytes + bounce_bytes,
+                )
+            else:
+                usable_ram = max(0, ram_budget_bytes - ram_reserve_bytes - bounce_bytes)
             self.ram_slots = min(total_experts, usable_ram // slot_bytes)
 
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
@@ -271,6 +314,9 @@ class ResidencyManager:
         self._decode_staging_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
         self._decode_staging_recorded = False
         self._pending_prefetches: dict[int, _PendingPrefetch] = {}
+        # RAM-tier slots that a queued host-to-GPU copy may still be reading.
+        self._ram_h2d_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
+        self._ram_slots_in_h2d: set[int] = set()
 
         self._vram_pool = _PoolIndex(self.vram_slots, cache_policy)
         self._ram_pool = _PoolIndex(self.ram_slots, cache_policy)
@@ -579,6 +625,18 @@ class ResidencyManager:
             )
         return self._eval_ref_slots(x_1d, slots, weights, down_quant_type, out_dtype=out_dtype)
 
+    def _mark_ram_reads(self, ram_slots: Sequence[int]) -> None:
+        """Remember RAM slots read by the copies just queued on the copy stream."""
+        if ram_slots and self._ram_h2d_done is not None and self._copy_stream is not None:
+            self._ram_h2d_done.record(self._copy_stream)
+            self._ram_slots_in_h2d.update(ram_slots)
+
+    def _wait_ram_reads(self) -> None:
+        if self._ram_slots_in_h2d:
+            assert self._ram_h2d_done is not None
+            self._ram_h2d_done.synchronize()
+            self._ram_slots_in_h2d.clear()
+
     def _sync_tier_transfers(
         self,
         pre_vram_slot: dict[ExpertKey, int],
@@ -600,6 +658,8 @@ class ResidencyManager:
                     self._ram_d2h_done.synchronize()
                     self._ram_d2h_recorded = False
                 synced_d2h = True
+                if r_slot in self._ram_slots_in_h2d:
+                    self._wait_ram_reads()
                 self.ram_tier[r_slot].copy_(cpu_buf)
             elif key in staged_idx_by_key:
                 self.ram_tier[r_slot].copy_(self.staging[staged_idx_by_key[key]], non_blocking=self._is_cuda)
@@ -646,6 +706,7 @@ class ResidencyManager:
 
         staged_idx_by_key: dict[ExpertKey, int] = {}
         miss_sources: list[tuple[int, torch.Tensor]] = []
+        ram_slots_read: list[int] = []
         nvme_miss_keys: list[ExpertKey] = []
         unique_miss_order: list[ExpertKey] = []
         access_records: dict[ExpertKey, tuple[float, int]] = {}
@@ -664,6 +725,7 @@ class ResidencyManager:
 
             if key in pre_ram_slot:
                 self.ram_hits += 1
+                self._ram_pool.touch(key, score, seq)
             else:
                 self.nvme_misses += 1
 
@@ -673,6 +735,7 @@ class ResidencyManager:
                 unique_miss_order.append(key)
                 if key in pre_ram_slot:
                     miss_sources.append((s_idx, self.ram_tier[pre_ram_slot[key]]))
+                    ram_slots_read.append(pre_ram_slot[key])
                 elif key in prefetched:
                     self.prefetch_hits += 1
                     used_prefetch_hit = True
@@ -683,26 +746,13 @@ class ResidencyManager:
             miss_slots.append(self.vram_slots + staged_idx_by_key[key])
             miss_weights.append(weight)
 
-        demand_bufs = self._read_experts_into_bounce(nvme_miss_keys)
-        for key in nvme_miss_keys:
-            miss_sources.append((staged_idx_by_key[key], demand_bufs[key]))
-
         x_1d = hidden_states[0]
         if self._is_cuda:
             assert self._copy_stream is not None
             compute_stream = torch.cuda.current_stream(self.device)
-            if miss_sources:
-                self._copy_stream.wait_stream(compute_stream)
-                with torch.cuda.stream(self._copy_stream):
-                    for s_idx, cpu_src in miss_sources:
-                        self.staging[s_idx].copy_(cpu_src, non_blocking=True)
-                    if demand_bufs and self._demand_copy_done is not None:
-                        self._demand_copy_done.record(self._copy_stream)
-                        self._demand_copy_recorded = True
-                    if used_prefetch_hit and self._prefetch_copy_done:
-                        self._prefetch_copy_done[pf_buf_set].record(self._copy_stream)
-                        self._prefetch_copy_recorded[pf_buf_set] = True
-
+            # Staging copies must follow earlier work that used those slots, but not this layer's hits.
+            earlier_compute = compute_stream.record_event()
+            # Launch the VRAM hits before blocking on NVMe so the GPU works while the misses are read.
             out_acc = (
                 self._compute_slots(
                     x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
@@ -710,6 +760,26 @@ class ResidencyManager:
                 if hit_slots
                 else None
             )
+
+        demand_bufs = self._read_experts_into_bounce(nvme_miss_keys)
+        for key in nvme_miss_keys:
+            miss_sources.append((staged_idx_by_key[key], demand_bufs[key]))
+
+        if self._is_cuda:
+            assert self._copy_stream is not None
+            if miss_sources:
+                self._copy_stream.wait_event(earlier_compute)
+                with torch.cuda.stream(self._copy_stream):
+                    for s_idx, cpu_src in miss_sources:
+                        self.staging[s_idx].copy_(cpu_src, non_blocking=True)
+                    self._mark_ram_reads(ram_slots_read)
+                    if demand_bufs and self._demand_copy_done is not None:
+                        self._demand_copy_done.record(self._copy_stream)
+                        self._demand_copy_recorded = True
+                    if used_prefetch_hit and self._prefetch_copy_done:
+                        self._prefetch_copy_done[pf_buf_set].record(self._copy_stream)
+                        self._prefetch_copy_recorded[pf_buf_set] = True
+
             if miss_slots:
                 compute_stream.wait_stream(self._copy_stream)
                 miss_acc = self._compute_slots(
@@ -853,7 +923,6 @@ class ResidencyManager:
             k: pre_ram_slot[k] for k, _, _ in stream_items if k in pre_ram_slot
         }
         evicted_pending_ram: dict[ExpertKey, torch.Tensor] = {}
-        in_flight_ram_reads: dict[int, torch.cuda.Event] = {}
 
         for chunk_idx, chunk in enumerate(chunks):
             assert next_io is not None
@@ -897,8 +966,7 @@ class ResidencyManager:
                         self.staging[s_idx].copy_(cpu_src, non_blocking=True)
                     self._conveyor_h2d_done[buf_idx].record(self._copy_stream)
                     self._conveyor_h2d_recorded[buf_idx] = True
-                for r_slot in ram_slots_read:
-                    in_flight_ram_reads[r_slot] = self._conveyor_h2d_done[buf_idx]
+                    self._mark_ram_reads(ram_slots_read)
                 compute_stream.wait_event(self._conveyor_h2d_done[buf_idx])
             else:
                 for s_idx, cpu_src in chunk_sources:
@@ -924,13 +992,6 @@ class ResidencyManager:
                     evicted_pending_ram[pkey] = self.ram_tier[old_r_slot].clone()
                     del pending_ram_keys[pkey]
 
-            if self._is_cuda and in_flight_ram_reads:
-                for rkey, r_slot in self._ram_pool.slots.items():
-                    if cur_pre_ram.get(rkey) != r_slot and (rkey in demand_bufs or rkey in prefetched):
-                        ev = in_flight_ram_reads.pop(r_slot, None)
-                        if ev is not None:
-                            ev.synchronize()
-
             self._sync_tier_transfers(cur_pre_vram, cur_pre_ram, staged_idx_by_key, demand_bufs, prefetched)
             if self._is_cuda:
                 assert compute_stream is not None
@@ -955,6 +1016,7 @@ class ResidencyManager:
         self._conveyor_h2d_recorded = [False, False]
         self._conveyor_compute_recorded = [False, False]
         self._decode_staging_recorded = False
+        self._wait_ram_reads()
         self.vram_hits = 0
         self.ram_hits = 0
         self.nvme_misses = 0
@@ -963,6 +1025,7 @@ class ResidencyManager:
 
     def clear_cache(self) -> None:
         self._drain_pending_prefetch(record_stats=False)
+        self._wait_ram_reads()
         self._vram_pool.clear()
         self._ram_pool.clear()
         self._freq.clear()
