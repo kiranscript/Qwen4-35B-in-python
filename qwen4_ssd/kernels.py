@@ -589,8 +589,10 @@ def triton_moe_decode(
     route_weights: torch.Tensor,
     layout: ExpertSlotLayout,
     down_quant_type: QuantType,
+    *,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Return one token's FP32 routed sum. Slot IDs address bank rows followed by staging rows.
+    """Return one token's float64-accumulated routed sum. Slot IDs address bank rows followed by staging rows.
 
     Each pool is a 2D uint8 tensor with one packed Expert slot per row. Pass the
     down format of the current layer. Either pool may have zero rows.
@@ -612,7 +614,7 @@ def triton_moe_decode(
         raise ValueError("Expected integer slot IDs and floating-point route weights.")
     routes = slot_ids.numel()
     if not routes:
-        return torch.zeros_like(x, dtype=torch.float32)
+        return torch.zeros_like(x, dtype=out_dtype)
     slots = slot_ids.contiguous()
     torch._assert_async(((slots >= 0) & (slots < len(bank) + len(staging))).all(), "Expert slot ID out of range.")
     weights = route_weights.float().contiguous()
@@ -638,7 +640,7 @@ def triton_moe_decode(
             down,
             8,
         )
-    return weighted.sum(dim=0)
+    return weighted.double().sum(dim=0).to(out_dtype)
 
 
 @dataclass(frozen=True)
@@ -655,13 +657,15 @@ def triton_moe_prefill(
     batches: Iterable[ExpertBatch],
     layout: ExpertSlotLayout,
     down_quant_type: QuantType,
+    *,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Accumulate an FP32 routed sum, consuming one resident or streamed expert batch at a time."""
+    """Accumulate a routed sum in float64, consuming one resident or streamed expert batch at a time."""
     h, i = layout.hidden_size, layout.intermediate_size
     down_bytes = layout.down_bytes(down_quant_type)
     if not x.is_cuda or x.ndim != 2 or x.shape[1] != h or not x.is_floating_point():
         raise ValueError("Expected a floating-point CUDA matrix of tokens matching the layout's hidden size.")
-    out = torch.zeros_like(x, dtype=torch.float32)
+    out = torch.zeros_like(x, dtype=torch.float64)
     for batch in batches:
         slot, rows, weights = batch.slot, batch.token_ids, batch.route_weights
         if slot.shape != (layout.slot_bytes,) or slot.dtype != torch.uint8 or not slot.is_contiguous():
@@ -682,5 +686,5 @@ def triton_moe_prefill(
         g = triton_quant_linear(tokens, gate, out_dtype=torch.float32)
         u = triton_quant_linear(tokens, up, out_dtype=torch.float32)
         y = triton_quant_linear(torch.nn.functional.silu(g) * u, down, out_dtype=torch.float32)
-        out.index_add_(0, rows, y * weights.float()[:, None])
-    return out
+        out.index_add_(0, rows, (y * weights.float()[:, None]).double())
+    return out.to(out_dtype)

@@ -954,3 +954,116 @@ def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_overri
         explicit_mb = (8 * slot_bytes) / (1024.0 * 1024.0) + 0.001
         mgr_explicit = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=explicit_mb)
         assert mgr_explicit.ram_slots == 8
+
+
+def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> None:
+    from qwen4_ssd.residency import ResidencyManager
+
+    cfg = _make_tiny_residency_config(num_layers=2, num_experts=8, top_k=4)
+    exp_path = tmp_path / "order_invariance.bin"
+    offsets, _ref_experts = _build_expert_file(exp_path, cfg, seed=9091)
+    probe_offsets_slot = offsets[(0, 0)]
+    slot_bytes = probe_offsets_slot.gate_bytes + probe_offsets_slot.up_bytes + probe_offsets_slot.down_bytes
+    two_slots_mb = (2.1 * slot_bytes) / (1024.0 * 1024.0)
+    many_slots_mb = (16.0 * slot_bytes) / (1024.0 * 1024.0)
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        use_triton = dev == "cuda"
+        gen = torch.Generator(device="cpu").manual_seed(2026)
+        x_dec = torch.randn((1, cfg.hidden_size), generator=gen, dtype=torch.float32).to(dev)
+        dec_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device=dev)
+        dec_w = torch.tensor([[0.13, 0.41, 0.19, 0.27]], dtype=torch.float32, device=dev)
+
+        x_pre = torch.randn((6, cfg.hidden_size), generator=gen, dtype=torch.float32).to(dev)
+        pre_ids = torch.tensor(
+            [
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+                [7, 3, 1, 5],
+                [2, 6, 0, 4],
+                [5, 2, 7, 0],
+                [3, 4, 6, 1],
+            ],
+            dtype=torch.long,
+            device=dev,
+        )
+        pre_w = torch.softmax(torch.randn((6, 4), generator=gen, dtype=torch.float32), dim=-1).to(dev)
+
+        with open_block_reader(exp_path, use_io_uring=False) as reader:
+            # 1. Decode hit/miss partition invariance (all-miss vs hits={0,2} vs hits={1,3} vs reversed all-hit)
+            mgr_cold = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=0.0, ram_cache_mb=0.0, prefetch=False
+            )
+            out_cold = mgr_cold.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+
+            mgr_02 = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
+            )
+            mgr_02.execute_decode(
+                0,
+                x_dec,
+                torch.tensor([[0, 2]], dtype=torch.long, device=dev),
+                torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
+                QuantType.Q4_1,
+                use_triton=use_triton,
+            )
+            out_02 = mgr_02.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+
+            mgr_13 = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
+            )
+            mgr_13.execute_decode(
+                0,
+                x_dec,
+                torch.tensor([[3, 1]], dtype=torch.long, device=dev),
+                torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
+                QuantType.Q4_1,
+                use_triton=use_triton,
+            )
+            out_13 = mgr_13.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+
+            mgr_all = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=many_slots_mb, ram_cache_mb=0.0, prefetch=False
+            )
+            mgr_all.execute_decode(
+                0,
+                x_dec,
+                torch.tensor([[3, 2, 1, 0]], dtype=torch.long, device=dev),
+                dec_w,
+                QuantType.Q4_1,
+                use_triton=use_triton,
+            )
+            out_all = mgr_all.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+
+            assert out_cold.dtype == torch.float32
+            assert float((out_cold - out_02).abs().max().item()) <= 1e-6
+            assert float((out_cold - out_13).abs().max().item()) <= 1e-6
+            assert float((out_cold - out_all).abs().max().item()) <= 1e-6
+
+            # 2. Prefill conveyor batch order invariance (all-VRAM vs 2-slot partial-VRAM+NVMe vs all-NVMe)
+            pre_cold = mgr_cold.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+
+            mgr_split = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
+            )
+            mgr_split.execute_decode(
+                1,
+                x_dec,
+                torch.tensor([[2, 5]], dtype=torch.long, device=dev),
+                torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
+                QuantType.Q4_0,
+                use_triton=use_triton,
+            )
+            pre_split = mgr_split.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+
+            mgr_warm = ResidencyManager(
+                cfg, offsets, reader, device=dev, vram_cache_mb=many_slots_mb, ram_cache_mb=0.0, prefetch=False
+            )
+            mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+            pre_warm = mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+
+            assert float((pre_cold - pre_split).abs().max().item()) <= 1e-6
+            assert float((pre_cold - pre_warm).abs().max().item()) <= 1e-6
+            for mgr_i in (mgr_cold, mgr_02, mgr_13, mgr_all, mgr_split, mgr_warm):
+                mgr_i.close()

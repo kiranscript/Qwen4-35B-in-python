@@ -910,6 +910,9 @@ print(json.dumps([
     assert tier2["original"]["free_running"]["metrics"]["all_finite"] is True
     assert tier2["original"]["llama_cpu_vs_cuda"]["status"] == "ok"
     assert report["parity"]["tier3"]["passed"] is True
+    assert report["parity"]["tier3"]["real_text"]["passed"] is True
+    assert report["parity"]["tier3"]["pytorch_triton_replay"]["passed"] is True
+    assert report["parity"]["tier3"]["pytorch_triton_replay"]["router_check"]["passed"] is True
     assert "cold_tg128_d0" in report["qwen4_ssd"]["cells"]
     assert "warm_tg128_d0" in report["qwen4_ssd"]["cells"]
     assert "warm_tg128_d4096" in report["qwen4_ssd"]["cells"]
@@ -1452,6 +1455,118 @@ if args.topk_out is not None:
     assert saved_t2["passed"] is False
     assert saved_t2["original"]["passed"] is True
     assert saved_t2["heldout"]["passed"] is False
+
+
+def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from qwen4_ssd.benchmark import TIER3_REALTEXT_TOKENS, _build_tier3_sequences, _worker_main
+
+    assert len(TIER3_REALTEXT_TOKENS) == 2056
+    d0_rt, pre_rt, dec_rt = _build_tier3_sequences(
+        248320, 248044, tier3_depth=2048, decode_len=8, prompt_kind="real_text"
+    )
+    assert len(pre_rt) == 2048 and len(dec_rt) == 8
+    assert pre_rt == list(TIER3_REALTEXT_TOKENS[:2048])
+    assert dec_rt == list(TIER3_REALTEXT_TOKENS[2048:2056])
+    assert len(d0_rt) == 8
+
+    gguf_path = tmp_path / "tiny_corrupt_slot.gguf"
+    _write_tiny_benchmark_gguf(gguf_path, seed=41)
+    monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
+    monkeypatch.setenv("QWEN4_BENCH_TIER3_DECODE_LEN", "4")
+
+    ref_f32 = tmp_path / "ref.f32"
+    ref_meta = tmp_path / "ref_meta.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier3-ref",
+                "--model",
+                str(gguf_path),
+                "--max-context",
+                "64",
+                "--tier3-depth",
+                "16",
+                "--out-ref",
+                str(ref_f32),
+                "--out-json",
+                str(ref_meta),
+                "--device",
+                "cpu",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+
+    clean_json = tmp_path / "clean_t3.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier3-check",
+                "--model",
+                str(gguf_path),
+                "--ref-logits",
+                str(ref_f32),
+                "--ref-meta",
+                str(ref_meta),
+                "--max-context",
+                "64",
+                "--vram-cache-mb",
+                "0.5",
+                "--ram-cache-mb",
+                "0.25",
+                "--cache-policy",
+                "lfu",
+                "--out-json",
+                str(clean_json),
+                "--device",
+                "cpu",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+    clean_rep = json.loads(clean_json.read_text(encoding="utf-8"))
+    assert clean_rep["passed"] is True
+
+    corrupt_json = tmp_path / "corrupt_t3.json"
+    rc_corrupt = _worker_main(
+        [
+            "--worker",
+            "tier3-check",
+            "--model",
+            str(gguf_path),
+            "--ref-logits",
+            str(ref_f32),
+            "--ref-meta",
+            str(ref_meta),
+            "--max-context",
+            "64",
+            "--vram-cache-mb",
+            "0.5",
+            "--ram-cache-mb",
+            "0.25",
+            "--cache-policy",
+            "lfu",
+            "--corrupt-cached-slot",
+            "--out-json",
+            str(corrupt_json),
+            "--device",
+            "cpu",
+            "--no-verify",
+        ]
+    )
+    assert rc_corrupt == 1
+    corrupt_rep = json.loads(corrupt_json.read_text(encoding="utf-8"))
+    assert corrupt_rep["passed"] is False
+    assert corrupt_rep["metrics"]["max_abs_error"] > 0.01
+    assert corrupt_rep["corrupted_slot"]["vram_slot_id"] >= 0
 
 
 

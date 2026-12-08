@@ -930,7 +930,7 @@ class MoEExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         if self._reader is not None:
-            out = torch.zeros_like(hidden_states, dtype=torch.float32)
+            out = torch.zeros_like(hidden_states, dtype=torch.float64)
             dev = hidden_states.device
             pin = dev.type == "cuda"
             linear_fn = _triton_quant_linear if (pin and self._use_triton) else ref_quant_linear
@@ -968,20 +968,20 @@ class MoEExperts(nn.Module):
                 u = linear_fn(x_e, up_qt, out_dtype=torch.float32)
                 expert_out = linear_fn(F.silu(g) * u, down_qt, out_dtype=torch.float32)
                 weighted = expert_out * top_k_weights[token_idx, slot_idx, None].float()
-                out.index_add_(0, token_idx, weighted)
+                out.index_add_(0, token_idx, weighted.double())
                 del gate_qt, up_qt, down_qt
             return out.to(hidden_states.dtype)
 
         assert self.gate_proj is not None and self.up_proj is not None and self.down_proj is not None
-        out = torch.zeros_like(hidden_states)
+        out = torch.zeros_like(hidden_states, dtype=torch.float64)
         for expert_idx in top_k_index.unique().tolist():
             token_idx, slot_idx = torch.where(top_k_index == expert_idx)
             x_e = hidden_states[token_idx]
             h = F.silu(F.linear(x_e, self.gate_proj[expert_idx])) * F.linear(x_e, self.up_proj[expert_idx])
             expert_out = F.linear(h, self.down_proj[expert_idx])
             weighted = expert_out * top_k_weights[token_idx, slot_idx, None]
-            out.index_add_(0, token_idx, weighted.to(out.dtype))
-        return out
+            out.index_add_(0, token_idx, weighted.double())
+        return out.to(hidden_states.dtype)
 
 
 class SharedExpert(nn.Module):

@@ -510,16 +510,18 @@ class ResidencyManager:
         slot_ids: list[int],
         route_weights: list[float],
         down_quant_type: QuantType,
+        *,
+        out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
-        out = torch.zeros_like(x_1d, dtype=torch.float32)
+        out = torch.zeros_like(x_1d, dtype=torch.float64)
         for slot_id, weight in zip(slot_ids, route_weights, strict=True):
             slot = self.vram_bank[slot_id] if slot_id < self.vram_slots else self.staging[slot_id - self.vram_slots]
             gate_qt, up_qt, down_qt = self._slot_weights(slot, down_quant_type)
             g = ref_quant_linear(x_1d, gate_qt, out_dtype=torch.float32)
             u = ref_quant_linear(x_1d, up_qt, out_dtype=torch.float32)
             y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
-            out.add_(y, alpha=weight)
-        return out
+            out.add_((y * weight).double())
+        return out.to(out_dtype)
 
     def _compute_prefill_batches(
         self,
@@ -528,6 +530,7 @@ class ResidencyManager:
         down_quant_type: QuantType,
         *,
         use_triton: bool,
+        out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
         if self._is_cuda and use_triton:
             from .kernels import ExpertBatch, triton_moe_prefill
@@ -537,8 +540,9 @@ class ResidencyManager:
                 [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
                 self.layout,
                 down_quant_type,
+                out_dtype=out_dtype,
             )
-        out = torch.zeros_like(x, dtype=torch.float32)
+        out = torch.zeros_like(x, dtype=torch.float64)
         for slot, rows, weights in batches:
             if not rows.numel():
                 continue
@@ -547,8 +551,8 @@ class ResidencyManager:
             g = ref_quant_linear(tokens, gate_qt, out_dtype=torch.float32)
             u = ref_quant_linear(tokens, up_qt, out_dtype=torch.float32)
             y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
-            out.index_add_(0, rows, y * weights.float()[:, None])
-        return out
+            out.index_add_(0, rows, (y * weights.float()[:, None]).double())
+        return out.to(out_dtype)
 
     def _compute_slots(
         self,
@@ -558,6 +562,7 @@ class ResidencyManager:
         down_quant_type: QuantType,
         *,
         use_triton: bool,
+        out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
         if self._is_cuda and use_triton:
             from .kernels import triton_moe_decode
@@ -570,8 +575,9 @@ class ResidencyManager:
                 torch.tensor(weights, dtype=torch.float32, device=self.device),
                 self.layout,
                 down_quant_type,
+                out_dtype=out_dtype,
             )
-        return self._eval_ref_slots(x_1d, slots, weights, down_quant_type)
+        return self._eval_ref_slots(x_1d, slots, weights, down_quant_type, out_dtype=out_dtype)
 
     def _sync_tier_transfers(
         self,
@@ -697,31 +703,40 @@ class ResidencyManager:
                         self._prefetch_copy_done[pf_buf_set].record(self._copy_stream)
                         self._prefetch_copy_recorded[pf_buf_set] = True
 
-            out_f32 = (
-                self._compute_slots(x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton)
+            out_acc = (
+                self._compute_slots(
+                    x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                )
                 if hit_slots
                 else None
             )
             if miss_slots:
                 compute_stream.wait_stream(self._copy_stream)
-                miss_f32 = self._compute_slots(x_1d, miss_slots, miss_weights, down_quant_type, use_triton=use_triton)
+                miss_acc = self._compute_slots(
+                    x_1d, miss_slots, miss_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                )
                 if self._decode_staging_done is not None:
                     self._decode_staging_done.record(compute_stream)
                     self._decode_staging_recorded = True
-                out_f32 = miss_f32 if out_f32 is None else (out_f32 + miss_f32)
-            assert out_f32 is not None
+                out_acc = miss_acc if out_acc is None else (out_acc + miss_acc)
+            assert out_acc is not None
         else:
             for s_idx, cpu_src in miss_sources:
                 self.staging[s_idx].copy_(cpu_src)
-            out_f32 = self._compute_slots(
-                x_1d, hit_slots + miss_slots, hit_weights + miss_weights, down_quant_type, use_triton=False
+            out_acc = self._compute_slots(
+                x_1d,
+                hit_slots + miss_slots,
+                hit_weights + miss_weights,
+                down_quant_type,
+                use_triton=False,
+                out_dtype=torch.float64,
             )
 
         for key in unique_miss_order:
             latest_score, latest_seq = access_records[key]
             self._admit_miss_policy(key, latest_score, latest_seq)
         self._sync_tier_transfers(pre_vram_slot, pre_ram_slot, staged_idx_by_key, demand_bufs, prefetched)
-        return out_f32.to(hidden_states.dtype).unsqueeze(0)
+        return out_acc.to(hidden_states.dtype).unsqueeze(0)
 
     @staticmethod
     def _group_active_experts(
@@ -815,16 +830,18 @@ class ResidencyManager:
         next_io = submit_chunk_io(0) if chunks else None
 
         if vram_batches:
-            out_f32 = self._compute_prefill_batches(hidden_states, vram_batches, down_quant_type, use_triton=use_triton)
+            out_acc = self._compute_prefill_batches(
+                hidden_states, vram_batches, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+            )
         else:
-            out_f32 = torch.zeros_like(hidden_states, dtype=torch.float32)
+            out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
 
         for key in vram_keys:
             score = self._record_access(key)
             self._vram_pool.touch(key, score, self._access_seq)
 
         if not chunks:
-            return out_f32.to(hidden_states.dtype)
+            return out_acc.to(hidden_states.dtype)
 
         compute_stream = torch.cuda.current_stream(self.device) if self._is_cuda else None
         if self._is_cuda and self._decode_staging_recorded:
@@ -887,8 +904,10 @@ class ResidencyManager:
                 for s_idx, cpu_src in chunk_sources:
                     self.staging[s_idx].copy_(cpu_src)
 
-            out_f32.add_(
-                self._compute_prefill_batches(hidden_states, eval_batches, down_quant_type, use_triton=use_triton)
+            out_acc.add_(
+                self._compute_prefill_batches(
+                    hidden_states, eval_batches, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                )
             )
 
             cur_pre_vram = dict(self._vram_pool.slots)
@@ -924,7 +943,7 @@ class ResidencyManager:
             assert self._copy_stream is not None
             self._demand_copy_done.record(self._copy_stream)
             self._demand_copy_recorded = True
-        return out_f32.to(hidden_states.dtype)
+        return out_acc.to(hidden_states.dtype)
 
     def reset(self) -> None:
         self._drain_pending_prefetch(record_stats=False)

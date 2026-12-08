@@ -102,6 +102,159 @@ TIER2_HELDOUT_PROMPTS: tuple[dict[str, Any], ...] = (
 )
 
 
+# Fixed 2056-token real-text Tier 3 prompt tokenized blindly from
+# GLOSSARY.md + docs/adr/0001..0005 before running Tier 3 experiments.
+TIER3_REALTEXT_TOKENS: tuple[int, ...] = (
+    2, 1167, 16451, 19, 12, 18, 20, 33, 3309, 69486, 271, 32, 16866, 11,
+    32680, 12654, 321, 81280, 263, 42903, 4560, 364, 4162, 279, 1510, 48, 16451, 19,
+    12, 18, 20, 33, 6481, 18, 33, 63, 1414, 1558, 24660, 4613, 264, 220,
+    19, 14944, 33, 18588, 1354, 321, 220, 21, 14944, 33, 21360, 7786, 539, 16350,
+    69764, 11312, 5774, 494, 23683, 7575, 35160, 13, 271, 550, 11106, 271, 13962, 4744,
+    33763, 271, 332, 6196, 28336, 92217, 198, 63, 48, 16451, 19, 12, 18, 20,
+    33, 6481, 18, 33, 7561, 279, 12924, 1558, 28336, 411, 4560, 5004, 25, 1141,
+    220, 19, 15, 45759, 24197, 1414, 23776, 5346, 1141, 2972, 9235, 1898, 159034, 11116,
+    10806, 22927, 369, 680, 314, 6676, 13, 198, 1511, 972, 22487, 1167, 16451, 19,
+    318, 354, 35134, 681, 629, 10673, 11, 76342, 55665, 1558, 271, 332, 19661, 6738,
+    6000, 92217, 198, 3833, 314, 279, 220, 18, 15, 13094, 12, 51319, 13224, 303,
+    279, 2972, 6196, 28336, 93868, 20368, 264, 8097, 6948, 2972, 674, 3127, 1528, 332,
+    791, 3817, 4598, 1056, 22494, 888, 3162, 10885, 13, 198, 1511, 972, 22487, 326,
+    9221, 6000, 11, 13094, 6000, 11, 61911, 6000, 271, 332, 95088, 12, 51319, 6000,
+    92217, 198, 3833, 314, 279, 220, 16, 15, 1167, 16451, 69355, 59930, 318, 48,
+    7532, 8, 13224, 303, 279, 2972, 6196, 28336, 332, 318, 28068, 11400, 6000, 681,
+    25460, 685, 310, 1510, 1209, 261, 66536, 63, 318, 17, 11, 15, 19, 23,
+    8, 3162, 10885, 494, 1141, 2972, 79852, 6297, 332, 4417, 264, 9218, 84209, 13,
+    198, 1511, 972, 22487, 2400, 12, 51319, 6000, 11, 3521, 6000, 11, 6326, 6000,
+    318, 354, 35134, 8, 271, 332, 674, 3127, 1528, 92217, 198, 760, 8097, 6948,
+    791, 25546, 4779, 321, 2716, 53843, 4011, 11354, 3808, 10885, 539, 1754, 2972, 19661,
+    6738, 6000, 159034, 11116, 1331, 1503, 524, 2965, 440, 2193, 2984, 13, 198, 1511,
+    972, 22487, 326, 9221, 1528, 11, 7920, 1528, 11, 6297, 271, 332, 79852, 6297,
+    92217, 198, 760, 9476, 6679, 321, 2663, 318, 6915, 84209, 6679, 8, 8341, 3808,
+    3162, 10885, 539, 1754, 2972, 95088, 12, 51319, 6000, 159034, 8020, 2972, 95088, 12,
+    51319, 13224, 332, 599, 799, 13, 198, 1511, 972, 22487, 6297, 318, 354, 35134,
+    681, 1528, 271, 332, 71432, 12, 7496, 92217, 198, 760, 2943, 37441, 31088, 16456,
+    27718, 36794, 3079, 25, 220, 19, 7561, 1510, 36794, 23023, 12748, 25, 220, 17,
+    20, 21, 31789, 421, 60322, 14835, 31088, 22327, 2094, 1754, 1146, 45759, 303, 279,
+    2972, 6196, 28336, 159034, 198, 1511, 972, 22487, 31088, 3511, 318, 354, 35134, 681,
+    10390, 3511, 271, 332, 24797, 36, 2424, 92217, 198, 760, 5227, 43314, 2424, 2945,
+    303, 1396, 6000, 314, 279, 2972, 6196, 28336, 93868, 28109, 1754, 3817, 1472, 220,
+    23, 314, 220, 17, 20, 21, 2972, 49, 17978, 11312, 332, 5346, 220, 16,
+    5904, 6009, 13, 198, 1511, 972, 22487, 91613, 11, 28964, 45, 318, 354, 35134,
+    681, 11312, 271, 332, 49, 17978, 6009, 92217, 198, 3833, 314, 279, 220, 17,
+    20, 21, 33539, 5227, 43314, 22983, 2491, 27718, 23825, 7561, 1510, 446, 7561, 1510,
+    2829, 31789, 4613, 264, 6000, 579, 2972, 24797, 36, 2424, 93868, 9476, 383, 23683,
+    7575, 4613, 279, 2972, 47, 19936, 54802, 19913, 332, 321, 27984, 1083, 10281, 2972,
+    1026, 24954, 61038, 332, 383, 7244, 13, 198, 1511, 972, 22487, 6009, 4528, 11,
+    50319, 11, 52853, 271, 332, 9235, 1898, 92217, 198, 760, 3495, 7869, 1099, 443,
+    12, 1466, 35838, 6751, 18054, 1898, 29752, 17, 15, 13, 20, 33, 4868, 11,
+    8977, 506, 6000, 220, 17, 8, 75237, 947, 1506, 943, 383, 1754, 3817, 318,
+    16, 21, 6761, 791, 3817, 364, 2330, 91431, 321, 479, 80239, 8, 321, 2483,
+    364, 1414, 2972, 4132, 477, 332, 440, 279, 2972, 6196, 28336, 159034, 198, 1511,
+    972, 22487, 644, 1466, 11, 37794, 1898, 318, 354, 35134, 1892, 421, 18675, 310,
+    279, 3817, 37794, 681, 307, 12, 1466, 13914, 271, 332, 44, 4100, 1901, 92217,
+    198, 760, 16923, 85958, 59780, 6000, 27718, 33831, 13, 19, 15, 31789, 49718, 4613,
+    279, 2972, 47, 19936, 54802, 19913, 332, 364, 63520, 45543, 13, 72938, 3162, 343,
+    16, 13, 198, 1511, 972, 22487, 9665, 1558, 11, 1727, 77, 6000, 271, 13962,
+    14269, 594, 1737, 24954, 271, 332, 47, 19936, 54802, 19913, 92217, 198, 760, 3074,
+    632, 26288, 1510, 39240, 27366, 43765, 16451, 19, 12, 18, 20, 33, 6481, 18,
+    33, 11668, 38, 19913, 63, 27718, 48, 16451, 19, 12, 18, 20, 33, 6481, 18,
+    33, 27325, 19, 62, 15, 75021, 1644, 31789, 4528, 999, 10503, 539, 1141, 462,
+    34098, 18036, 22841, 321, 21050, 12, 17, 20, 21, 13, 11396, 411, 4560, 321,
+    279, 2972, 62428, 332, 1301, 411, 4581, 999, 5774, 440, 6942, 12977, 1996, 8714,
+    13, 198, 1511, 972, 22487, 279, 13914, 11, 279, 54802, 19913, 318, 354, 35134,
+    681, 1996, 10866, 12524, 271, 332, 10327, 33256, 92217, 198, 760, 2503, 10042, 7786,
+    411, 4560, 369, 5617, 321, 23185, 2272, 25, 1510, 169629, 220, 19, 14944, 33,
+    63, 21966, 18588, 1354, 321, 1510, 169629, 220, 21, 14944, 33, 63, 3357, 21360,
+    383, 13928, 14, 7198, 43, 17, 13, 198, 1511, 972, 22487, 11436, 3798, 11,
+    20012, 31184, 271, 332, 1026, 24954, 25165, 92217, 198, 3833, 314, 279, 2250, 5638,
+    5684, 9668, 2972, 49, 17978, 11312, 332, 303, 41662, 4478, 321, 34217, 8390, 25,
+    279, 21966, 2972, 18232, 1354, 5883, 93868, 279, 3357, 2972, 32784, 25165, 93868, 321,
+    279, 2972, 47, 19936, 54802, 19913, 332, 383, 23683, 7575, 35160, 13, 198, 1511,
+    972, 22487, 6297, 2119, 11, 974, 1043, 6000, 271, 332, 18232, 1354, 5883, 92217,
+    198, 760, 8097, 6948, 7087, 314, 21966, 15250, 9668, 3882, 2972, 49, 17978, 11312,
+    332, 15784, 279, 29754, 18394, 2397, 17830, 517, 53566, 11, 2972, 674, 3127, 1528,
+    93868, 321, 2972, 79852, 6297, 159034, 198, 1511, 972, 22487, 21966, 6297, 11, 6009,
+    4779, 271, 332, 32784, 25165, 92217, 198, 760, 59056, 46120, 3357, 61932, 7087, 9668,
+    7948, 2972, 49, 17978, 11312, 332, 3514, 12404, 494, 279, 2972, 18232, 1354, 5883,
+    332, 2785, 279, 2972, 10327, 33256, 159034, 198, 1511, 972, 22487, 13540, 6297, 11,
+    3357, 974, 1043, 271, 332, 71764, 9167, 92217, 198, 32, 8097, 6948, 23014, 4613,
+    279, 2972, 18232, 1354, 5883, 332, 466, 2972, 32784, 25165, 332, 26678, 799, 4434,
+    47029, 10027, 11, 6009, 816, 44646, 2972, 49, 17978, 6009, 332, 95296, 13, 198,
+    1511, 972, 22487, 6297, 4202, 11, 4011, 9167, 11, 4528, 2424, 271, 332, 608,
+    3982, 4011, 92217, 198, 32, 11886, 8097, 6948, 21966, 26622, 1429, 310, 1542, 8981,
+    799, 12105, 2972, 49, 17978, 11312, 332, 318, 28049, 3514, 823, 286, 3882, 2972,
+    71764, 15250, 332, 494, 279, 2972, 18232, 1354, 5883, 40557, 321, 310, 5091, 1923,
+    30319, 290, 25903, 2261, 2972, 1073, 66538, 829, 7320, 159034, 198, 1511, 972, 22487,
+    18211, 12858, 11, 2643, 15167, 11, 32566, 4011, 318, 8761, 18675, 310, 3357, 1510,
+    46, 30688, 63, 353, 17011, 4779, 8, 271, 332, 10071, 41372, 87363, 92217, 198,
+    8068, 21473, 37715, 35160, 5122, 314, 6000, 1510, 43, 10, 16, 63, 6, 82,
+    18569, 2972, 49, 17978, 11312, 332, 27193, 5499, 440, 6000, 1510, 43, 63, 6,
+    82, 21966, 33303, 13, 198, 1511, 972, 22487, 829, 10313, 11, 3870, 7560, 271, 332,
+    1073, 66538, 829, 7320, 92217, 198, 52782, 8427, 421, 22327, 1754, 6000, 579, 4393,
+    2972, 49, 17978, 11312, 332, 91291, 974, 23683, 7575, 2957, 791, 6000, 748, 9640,
+    10885, 4191, 1754, 12977, 1301, 13, 198, 1511, 972, 22487, 6937, 290, 16401, 11,
+    11540, 290, 829, 7320, 318, 354, 35134, 8, 271, 13962, 38643, 2022, 594, 59542,
+    286, 271, 332, 8589, 92217, 198, 760, 4751, 9885, 910, 7873, 1429, 310, 9845,
+    2972, 4132, 477, 92217, 462, 34098, 18036, 1510, 4549, 382, 63, 27718, 80, 16451,
+    19, 697, 4493, 4185, 31789, 364, 279, 2972, 82733, 2124, 93868, 321, 2136, 1510,
+    636, 2933, 6982, 63, 4162, 279, 4581, 1788, 2972, 47, 19936, 54802, 19913, 332,
+    364, 2400, 220, 18, 20, 33, 11988, 13, 198, 1511, 972, 22487, 4751, 7793, 11,
+    50966, 271, 332, 82733, 2124, 92217, 198, 32, 542, 5917, 2625, 26388, 1510, 80,
+    16451, 19, 697, 4493, 4185, 63, 28336, 45328, 1396, 23016, 4416, 318, 18, 2972,
+    19661, 6738, 13224, 332, 478, 220, 16, 2972, 95088, 12, 51319, 6000, 93868, 2972,
+    71432, 12, 48304, 93868, 2526, 2972, 24797, 36, 9714, 93868, 2526, 2972, 9235, 1898,
+    40557, 748, 4821, 2972, 4132, 477, 332, 321, 6297, 6813, 1542, 303, 6283, 22756,
+    13, 198, 1511, 972, 22487, 20701, 1558, 11, 13033, 1558, 271, 332, 4132, 477,
+    92217, 198, 62253, 15796, 1881, 411, 4560, 321, 279, 2972, 8589, 332, 318, 429,
+    1881, 279, 4778, 19954, 16240, 971, 263, 1752, 321, 279, 20181, 3726, 22806, 1752,
+    8, 2785, 10661, 33625, 14454, 2924, 13, 198, 1511, 972, 22487, 55404, 11, 81259,
+    271, 332, 62428, 92217, 198, 7090, 1510, 636, 2933, 6982, 63, 4162, 279, 4581,
+    1788, 2972, 47, 19936, 54802, 19913, 332, 440, 1581, 974, 1043, 7789, 1172, 279,
+    1788, 2972, 10327, 33256, 93868, 4800, 3008, 13909, 23314, 440, 411, 4560, 318, 37024,
+    2835, 1510, 92937, 63, 948, 2420, 553, 198, 1511, 972, 22487, 41424, 11, 5604,
+    271, 332, 51, 47248, 25045, 92217, 198, 7090, 1510, 636, 2933, 6982, 63, 4162,
+    279, 4581, 1788, 2972, 47, 19936, 54802, 19913, 332, 440, 31349, 974, 1043, 7789,
+    1172, 279, 1788, 2972, 10327, 33256, 93868, 4800, 15784, 279, 2972, 62428, 332, 748,
+    30143, 7929, 2496, 39531, 2195, 839, 2272, 16184, 13, 198, 1511, 972, 22487, 1786,
+    37208, 90448, 6982, 11, 32237, 25045, 271, 332, 1178, 35, 21059, 92217, 198, 760,
+    41954, 2136, 27502, 3108, 27718, 26157, 12, 753, 67, 31789, 421, 10633, 4055, 6009,
+    26931, 1510, 46, 30688, 63, 23683, 7575, 61610, 321, 54004, 3481, 1510, 48, 16451,
+    19, 12, 18, 20, 33, 6481, 18, 33, 63, 16401, 4478, 1518, 31404, 279, 2972,
+    47, 19936, 54802, 19913, 159034, 198, 1511, 972, 22487, 12977, 1228, 11, 11436, 1716,
+    1358, 2, 16952, 59444, 27366, 1167, 19, 62, 15, 54802, 19913, 430, 343, 16,
+    2100, 28336, 271, 1596, 8712, 1510, 39240, 27366, 43765, 16451, 19, 12, 18, 20,
+    33, 6481, 18, 33, 11668, 38, 19913, 63, 27718, 48, 16451, 19, 12, 18, 20,
+    33, 6481, 18, 33, 27325, 19, 62, 15, 75021, 1644, 7561, 22841, 1510, 16202,
+    64, 22, 15, 9500, 53238, 17, 23, 18, 17, 17, 68, 18, 290, 16,
+    16, 68, 17, 17, 19, 23, 19, 23, 24, 18, 21, 10481, 15, 620,
+    8058, 21, 7561, 1510, 18, 17, 11, 16, 22, 16, 11, 17, 23, 19,
+    11, 22, 21, 23, 63, 5639, 11, 21050, 12, 17, 20, 21, 1510, 20,
+    68, 16, 16, 18, 20, 18, 5137, 15, 67, 19, 24, 16, 65, 18,
+    24, 24, 66, 21, 22, 69, 21, 64, 17, 22, 3510, 732, 19, 15,
+    20, 22, 19, 69, 18, 18, 67, 23, 20, 66, 23, 66, 21, 18,
+    20, 24, 64, 18, 1795, 16, 24, 20, 16, 66, 20, 19, 16, 69,
+    16, 24, 21, 31789, 430, 343, 16, 579, 2972, 47, 19936, 54802, 19913, 332,
+    4598, 1056, 58986, 67194, 579, 21213, 1510, 4505, 27325, 19, 9802, 44272, 63, 71590,
+    466, 1510, 59865, 19, 6645, 50, 27653, 1848, 264, 220, 19, 14944, 33, 21966,
+    11, 1510, 39240, 27366, 1167, 19, 62, 15, 63, 13205, 279, 29754, 18394, 2397,
+    17830, 517, 53566, 5346, 1510, 17241, 12756, 63, 310, 1510, 16, 13, 20, 19,
+    14944, 33, 63, 318, 273, 2241, 3835, 16, 13, 24, 14944, 33, 18588, 1354,
+    364, 1528, 321, 3835, 16, 11, 15, 20, 15, 3882, 2972, 18232, 1354, 5883,
+    332, 15250, 8, 321, 10220, 220, 16, 16, 20, 314, 220, 16, 17, 15,
+    2972, 49, 17978, 6009, 332, 74451, 303, 1510, 48, 19, 62, 15, 63, 5346,
+    220, 20, 303, 1510, 48, 19, 62, 16, 7561, 9976, 2446, 81280, 263, 61369,
+    16866, 321, 32680, 13, 271, 550, 20495, 290, 14147, 271, 12, 2972, 242332, 67194,
+    1510, 4505, 27325, 19, 9802, 1063, 63, 593, 1510, 4505, 27325, 19, 9802, 1203,
+    63, 318, 16, 16, 44, 10, 15400, 29478, 31230, 25, 4918, 220, 19, 14813,
+    4131, 321, 21192, 3809, 3838, 18781, 11, 694, 1141, 2397, 17830, 517, 53566, 478,
+    1510, 17241, 12756, 63, 57496, 1510, 17, 13, 17, 18, 4006, 17, 13, 18,
+    23, 14944, 33, 63, 18588, 1354, 318, 9936, 1235, 2972, 18232, 1354, 5883, 332,
+    8390, 43859, 8, 321, 1141, 2972, 49, 17978, 11312, 332, 6311, 220, 18, 4006,
+    19, 2184, 4425, 19251, 27718, 59865, 19, 6645, 50, 7561, 1510, 48, 19, 9802,
+    7561, 1510, 48, 20, 9802, 7561, 1510, 48, 21, 9802, 63, 681, 81288, 81280,
+    263, 9705, 22373, 321, 6282, 34, 13,
+)
+
+
 class ParityGateError(RuntimeError):
     """Raised when Tier 2 or Tier 3 Parity (or Memory envelope) checks fail."""
 
@@ -1478,6 +1631,28 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
             f"peak_rss={_fmt_opt(t3env.get('peak_rss_mib'), '.1f')} MiB"
         ),
     ]
+    if isinstance(t3.get("real_text"), Mapping):
+        rt = t3["real_text"]
+        rtm = rt.get("metrics", {})
+        rtenv = rt.get("memory_envelope", {})
+        lines.append(
+            f"  Tier 3 (real text):       passed={rt.get('passed')} | "
+            f"top1={_fmt_opt(rtm.get('top1_agreement'))} | "
+            f"max_abs={_fmt_opt(rtm.get('max_abs_error'), '.6f')} | "
+            f"reset_err={_fmt_opt(rt.get('reset_replay_error'), '.6f')} | "
+            f"peak_vram={_fmt_opt(rtenv.get('peak_vram_mib'), '.1f')} MiB"
+        )
+    if isinstance(t3.get("pytorch_triton_replay"), Mapping):
+        pt = t3["pytorch_triton_replay"]
+        ptm = pt.get("metrics", {})
+        ptrc = pt.get("router_check", {})
+        lines.append(
+            f"  Tier 3 (Triton vs PT):    passed={pt.get('passed')} | "
+            f"top1={_fmt_opt(ptm.get('top1_agreement'))} | "
+            f"max_abs={_fmt_opt(ptm.get('max_abs_error'), '.6f')} | "
+            f"disagreements={ptrc.get('disagreement_count')}/{ptrc.get('total_layer_tokens')} | "
+            f"max_prob_gap={_fmt_opt(ptrc.get('max_prob_gap_observed'), '.6f')}"
+        )
     t2_rc = t2.get("router_check")
     if isinstance(t2_rc, Mapping):
         lines.append(
@@ -1597,18 +1772,33 @@ def _build_tier3_sequences(
     *,
     tier3_depth: int,
     decode_len: int,
+    prompt_kind: str = "random",
 ) -> tuple[list[int], list[int], list[int]]:
     import torch
 
     gen = torch.Generator(device="cpu").manual_seed(20261207)
     d0_len = min(16, max(4, decode_len))
     d0_tokens = [int(t) for t in torch.randint(0, vocab_size, (d0_len,), generator=gen).tolist()]
-    d_long_prefix = [int(t) for t in torch.randint(0, vocab_size, (tier3_depth,), generator=gen).tolist()]
-    d_long_decode = [int(t) for t in torch.randint(0, vocab_size, (decode_len,), generator=gen).tolist()]
     if eos_token_id is not None and 0 <= eos_token_id < vocab_size:
         d0_tokens[min(2, d0_len - 1)] = eos_token_id
         if d0_len > 9:
             d0_tokens[9] = eos_token_id
+
+    if prompt_kind == "real_text":
+        need = tier3_depth + decode_len
+        src = TIER3_REALTEXT_TOKENS
+        if need > len(src):
+            src = (src * ((need // len(src)) + 1))[:need]
+        else:
+            src = src[:need]
+        toks = [int(t % vocab_size) if vocab_size < 200000 else int(t) for t in src]
+        return d0_tokens, toks[:tier3_depth], toks[tier3_depth : tier3_depth + decode_len]
+
+    if prompt_kind != "random":
+        raise ValueError(f"Unsupported Tier 3 prompt_kind: {prompt_kind!r}")
+    d_long_prefix = [int(t) for t in torch.randint(0, vocab_size, (tier3_depth,), generator=gen).tolist()]
+    d_long_decode = [int(t) for t in torch.randint(0, vocab_size, (decode_len,), generator=gen).tolist()]
+    if eos_token_id is not None and 0 <= eos_token_id < vocab_size:
         if tier3_depth > 11:
             d_long_prefix[11] = eos_token_id
         if decode_len > 2:
@@ -2571,11 +2761,15 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
 
     from .engine import Engine
     from .loader import load_gguf
+    from .model import MoEBlock
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
     decode_len = _env_int("QWEN4_BENCH_TIER3_DECODE_LEN", _env_int("QWEN4_BENCH_TG_LEN", 8))
     tier3_depth = int(args.tier3_depth)
+    prompt_kind = str(getattr(args, "prompt_kind", "random"))
+    use_triton_ref = not bool(getattr(args, "no_triton", False))
+    out_topk_path = getattr(args, "out_topk", None)
     verified_token = _load_verified_stat_token(args)
 
     with (
@@ -2585,7 +2779,7 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=False,
+            use_triton=use_triton_ref,
             residency=False,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2598,16 +2792,48 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
             model.config.eos_token_id,
             tier3_depth=tier3_depth,
             decode_len=min(decode_len, max(1, args.max_context - tier3_depth)),
+            prompt_kind=prompt_kind,
         )
-        d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
-            engine, d0_tokens, d_long_prefix, d_long_decode, prefill_chunk=prefill_chunk
-        )
+        recorded_chunks: dict[int, list[np.ndarray]] = {i: [] for i in range(len(model.layers))}
+        orig_routes: list[tuple[MoEBlock, Any]] = []
+        if out_topk_path is not None:
+            for l_idx, layer_mod in enumerate(model.layers):
+                mlp = cast(MoEBlock, layer_mod.mlp)
+                orig_r = mlp.route
+                orig_routes.append((mlp, orig_r))
+
+                def _record_route(
+                    hidden_states: torch.Tensor,
+                    *,
+                    _orig: Any = orig_r,
+                    _li: int = l_idx,
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    tw, ti = _orig(hidden_states)
+                    recorded_chunks[_li].append(ti.detach().to(torch.int32).cpu().numpy())
+                    return tw, ti
+
+                cast(Any, mlp).route = _record_route
+
+        try:
+            d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
+                engine, d0_tokens, d_long_prefix, d_long_decode, prefill_chunk=prefill_chunk
+            )
+        finally:
+            for mlp, orig_r in orig_routes:
+                cast(Any, mlp).route = orig_r
         mem = _collect_memory_usage(engine.device)
+
+    if out_topk_path is not None:
+        layer_seqs = [np.concatenate(recorded_chunks[i], axis=0) for i in range(len(model.layers))]
+        topk_arr = np.stack(layer_seqs, axis=1).astype("<i4", copy=False)
+        cast(Any, np.save)(out_topk_path, topk_arr)
 
     combined = np.concatenate([d0, d_long, d0_post], axis=0).astype("<f4")
     Path(args.out_ref).write_bytes(combined.tobytes())
     meta = {
         "vocab_size": model.config.vocab_size,
+        "prompt_kind": prompt_kind,
+        "use_triton_ref": use_triton_ref,
         "d0_tokens": d0_tokens,
         "d_long_prefix": d_long_prefix,
         "d_long_decode": d_long_decode,
@@ -2626,9 +2852,11 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
 
 def _worker_tier3_check(args: argparse.Namespace) -> int:
     import torch
+    import torch.nn.functional as F
 
     from .engine import Engine
     from .loader import load_gguf
+    from .model import MoEBlock, _linear_dtype
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     meta = json.loads(Path(args.ref_meta).read_text(encoding="utf-8"))
@@ -2644,8 +2872,16 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     ref_d_long = ref_all[d0_len : d0_len + d_long_len]
     ref_d0_post = ref_all[d0_len + d_long_len :]
 
+    ref_topk_path = getattr(args, "ref_topk", None)
+    ref_topk = np.load(ref_topk_path) if ref_topk_path else None
+    corrupt_slot = bool(getattr(args, "corrupt_cached_slot", False))
+
     prefetch = not args.no_prefetch
     verified_token = _load_verified_stat_token(args)
+    disagreements: list[dict[str, Any]] = []
+    total_layer_tokens = [0]
+    corrupted_slot_info: dict[str, Any] | None = None
+
     with (
         load_gguf(
             args.model,
@@ -2669,13 +2905,153 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
             prefetch=prefetch,
         ) as engine,
     ):
-        d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
-            engine,
-            meta["d0_tokens"],
-            meta["d_long_prefix"],
-            meta["d_long_decode"],
-            prefill_chunk=int(meta["prefill_chunk"]),
-        )
+        orig_forwards: list[tuple[MoEBlock, Any]] = []
+        if ref_topk is not None:
+            if ref_topk.shape[1] != model.config.num_hidden_layers:
+                raise RuntimeError(
+                    f"Tier 3 ref_topk layers mismatch: expected {model.config.num_hidden_layers}, "
+                    f"got {ref_topk.shape[1]}."
+                )
+            cursors = [0 for _ in range(len(model.layers))]
+            for l_idx, layer_mod in enumerate(model.layers):
+                mlp = cast(MoEBlock, layer_mod.mlp)
+                orig_fwd = mlp.forward
+                orig_r = mlp.route
+                orig_forwards.append((mlp, orig_fwd))
+
+                def _replay_fwd(
+                    hidden_states: torch.Tensor,
+                    *,
+                    residency: Any = None,
+                    layer_idx: int | None = None,
+                    _orig_fwd: Any = orig_fwd,
+                    _orig: Any = orig_r,
+                    _mlp: MoEBlock = mlp,
+                    _li: int = l_idx,
+                ) -> torch.Tensor:
+                    assert ref_topk is not None
+                    seq_len = int(hidden_states.shape[0])
+                    start_tok = cursors[_li]
+                    cursors[_li] = start_tok + seq_len
+                    if start_tok + seq_len > int(ref_topk.shape[0]):
+                        raise RuntimeError(
+                            f"Tier 3 ref_topk exhausted at layer={_li}: "
+                            f"{start_tok + seq_len} > {ref_topk.shape[0]}."
+                        )
+                    forced_np = ref_topk[start_tok : start_tok + seq_len, _li, :]
+                    forced_idx = torch.from_numpy(forced_np.copy()).to(
+                        device=hidden_states.device, dtype=torch.long
+                    )
+
+                    _, our_ti = _orig(hidden_states)
+                    rlogits = _mlp.gate(hidden_states.to(_linear_dtype(_mlp.gate, hidden_states.dtype)))
+                    rprobs = F.softmax(rlogits, dim=-1, dtype=torch.float32)
+
+                    probs_cpu = rprobs.detach().cpu().numpy()
+                    logits_cpu = rlogits.detach().float().cpu().numpy()
+                    our_cpu = our_ti.detach().cpu().numpy()
+                    for row in range(seq_len):
+                        s_our = set(int(x) for x in our_cpu[row].tolist())
+                        s_ref = set(int(x) for x in forced_np[row].tolist())
+                        if s_our != s_ref:
+                            only_our = sorted(s_our - s_ref)
+                            only_ref = sorted(s_ref - s_our)
+                            p_our_max = max(float(probs_cpu[row, e]) for e in only_our)
+                            p_ref_min = min(float(probs_cpu[row, e]) for e in only_ref)
+                            z_our_max = max(float(logits_cpu[row, e]) for e in only_our)
+                            z_ref_min = min(float(logits_cpu[row, e]) for e in only_ref)
+                            ranks = np.argsort(-probs_cpu[row])
+                            rank_map = {int(e): r for r, e in enumerate(ranks.tolist())}
+                            disagreements.append(
+                                {
+                                    "mode": "tier3_sequence",
+                                    "prompt_index": 0,
+                                    "pos": start_tok + row,
+                                    "layer": _li,
+                                    "n_diff": len(only_our),
+                                    "prob_gap": p_our_max - p_ref_min,
+                                    "logit_gap": z_our_max - z_ref_min,
+                                    "max_llama_rank": max(rank_map[e] for e in only_ref),
+                                }
+                            )
+                    total_layer_tokens[0] += seq_len
+
+                    forced_weights = torch.gather(rprobs, -1, forced_idx)
+                    if _mlp.norm_topk_prob:
+                        forced_weights = forced_weights / forced_weights.sum(dim=-1, keepdim=True)
+                    forced_weights_dt = forced_weights.to(rlogits.dtype)
+
+                    def _forced_route(_x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                        return forced_weights_dt, forced_idx
+
+                    cast(Any, _mlp).route = _forced_route
+                    try:
+                        return cast(
+                            torch.Tensor, _orig_fwd(hidden_states, residency=residency, layer_idx=layer_idx)
+                        )
+                    finally:
+                        cast(Any, _mlp).route = _orig
+
+                cast(Any, mlp).forward = _replay_fwd
+
+        orig_exec_dec = None
+        res_mgr = engine.residency
+        if corrupt_slot and res_mgr is not None:
+            orig_exec_dec = res_mgr.execute_decode
+            did_corrupt = [False]
+
+            def _corrupting_exec_dec(
+                layer_idx: int,
+                hidden_states: torch.Tensor,
+                top_k_index: torch.Tensor,
+                top_k_weights: torch.Tensor,
+                down_quant_type: Any,
+                *,
+                use_triton: bool = True,
+            ) -> torch.Tensor:
+                nonlocal corrupted_slot_info
+                assert orig_exec_dec is not None and res_mgr is not None
+                if not did_corrupt[0]:
+                    for eid in top_k_index[0].tolist():
+                        slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
+                        if slot_id is not None:
+                            # Flip quantized payload nibbles in an active slot (keeps FP16 scales finite).
+                            res_mgr.vram_bank[slot_id, 2:18] ^= 0x55
+                            res_mgr.vram_bank[slot_id, 20:36] ^= 0x55
+                            did_corrupt[0] = True
+                            corrupted_slot_info = {
+                                "layer_idx": int(layer_idx),
+                                "expert_id": int(eid),
+                                "vram_slot_id": int(slot_id),
+                            }
+                            break
+                return orig_exec_dec(
+                    layer_idx,
+                    hidden_states,
+                    top_k_index,
+                    top_k_weights,
+                    down_quant_type,
+                    use_triton=use_triton,
+                )
+
+            cast(Any, res_mgr).execute_decode = _corrupting_exec_dec
+
+        try:
+            d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
+                engine,
+                meta["d0_tokens"],
+                meta["d_long_prefix"],
+                meta["d_long_decode"],
+                prefill_chunk=int(meta["prefill_chunk"]),
+            )
+        finally:
+            for mlp, orig_fwd in orig_forwards:
+                cast(Any, mlp).forward = orig_fwd
+            if res_mgr is not None and orig_exec_dec is not None:
+                cast(Any, res_mgr).execute_decode = orig_exec_dec
+
+        if corrupt_slot and corrupted_slot_info is None:
+            raise RuntimeError("Negative control --corrupt-cached-slot never observed an active VRAM cache hit.")
         mem = _collect_memory_usage(engine.device)
 
     actual_all = np.concatenate([d0, d_long, d0_post], axis=0)
@@ -2685,9 +3061,25 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
         peak_rss_bytes=mem["peak_rss_bytes"],
         reset_replay_error=reset_err,
     )
+    if ref_topk is not None:
+        gate["replay_mode"] = "same_expert_ids"
+        router_check = evaluate_tier2_router_check(
+            disagreements,
+            total_layer_tokens=total_layer_tokens[0],
+        )
+        gate["router_check"] = router_check
+        if not router_check["passed"]:
+            gate["passed"] = False
+            for msg in router_check["failures"]:
+                gate["failures"].append(f"[router] {msg}")
+    if corrupted_slot_info is not None:
+        gate["corrupted_slot"] = corrupted_slot_info
+
     gate["variant"] = f"{args.cache_policy}_prefetch_{'on' if prefetch else 'off'}"
     gate["cache_policy"] = args.cache_policy
     gate["prefetch"] = prefetch
+    gate["prompt_kind"] = meta.get("prompt_kind", "random")
+    gate["use_triton_ref"] = meta.get("use_triton_ref", True)
     gate["depth_0"] = compute_logit_parity_metrics(d0, ref_d0)
     gate["depth_long"] = compute_logit_parity_metrics(d_long, ref_d_long)
     gate["post_reset"] = compute_logit_parity_metrics(d0_post, ref_d0_post)
@@ -3122,122 +3514,216 @@ def _run_tier3_suite(
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
-    ref_logits = work_dir / "tier3_eager_ref.f32"
-    ref_meta = work_dir / "tier3_eager_meta.json"
-    ref_args = [
-        "--worker",
-        "tier3-ref",
-        "--model",
-        str(model_path),
-        "--max-context",
-        str(max_context),
-        "--tier3-depth",
-        str(tier3_depth),
-        "--out-ref",
-        str(ref_logits),
-        "--out-json",
-        str(ref_meta),
-    ]
-    _append_common_worker_args(
-        ref_args,
-        device=device,
-        vram_cache_mb=None,
-        ram_cache_mb=None,
-        no_verify=no_verify,
-        sha256=sha256,
-        verified_receipt=verified_receipt,
-    )
-    t_ref0 = time.perf_counter()
-    _log_stage(f"running Tier 3 uncached eager reference (depth={tier3_depth})...")
-    ref_res = _run_python_worker(ref_args, verified_receipt=verified_receipt)
-    if ref_res.returncode != 0 or not ref_logits.is_file() or not ref_meta.is_file():
-        raise RuntimeError(
-            f"Tier 3 eager reference worker failed (rc={ref_res.returncode}): "
-            f"{(ref_res.stderr or ref_res.stdout).strip()[-1000:]}"
-        )
-    _log_stage(f"Tier 3 eager reference finished in {time.perf_counter() - t_ref0:.1f}s")
+    all_variants = (("lfu", True), ("lfu", False), ("lru", True), ("lru", False))
 
-    variant_results: dict[str, dict[str, Any]] = {}
-    all_passed = True
-    failures: list[str] = []
-    worst_abs = 0.0
-    worst_reset = 0.0
-    min_top1 = 1.0
-    peak_vram = 0
-    peak_rss = 0
-
-    for policy, prefetch in (("lfu", True), ("lfu", False), ("lru", True), ("lru", False)):
-        vname = f"{policy}_prefetch_{'on' if prefetch else 'off'}"
-        out_json = work_dir / f"tier3-{vname}.json"
-        chk_args = [
+    def _run_tier3_pass(
+        *,
+        tag: str,
+        prompt_kind: str,
+        use_triton_ref: bool,
+        capture_topk: bool,
+        variants: Sequence[tuple[str, bool]],
+    ) -> dict[str, Any]:
+        ref_logits = work_dir / f"tier3_{tag}_ref.f32"
+        ref_meta = work_dir / f"tier3_{tag}_meta.json"
+        ref_topk = work_dir / f"tier3_{tag}_topk.npy"
+        ref_args = [
             "--worker",
-            "tier3-check",
+            "tier3-ref",
             "--model",
             str(model_path),
-            "--ref-logits",
-            str(ref_logits),
-            "--ref-meta",
-            str(ref_meta),
             "--max-context",
             str(max_context),
-            "--cache-policy",
-            policy,
+            "--tier3-depth",
+            str(tier3_depth),
+            "--prompt-kind",
+            prompt_kind,
+            "--out-ref",
+            str(ref_logits),
             "--out-json",
-            str(out_json),
+            str(ref_meta),
         ]
-        if not prefetch:
-            chk_args.append("--no-prefetch")
+        if not use_triton_ref:
+            ref_args.append("--no-triton")
+        if capture_topk:
+            ref_args.extend(["--out-topk", str(ref_topk)])
         _append_common_worker_args(
-            chk_args,
+            ref_args,
             device=device,
-            vram_cache_mb=vram_cache_mb,
-            ram_cache_mb=ram_cache_mb,
+            vram_cache_mb=None,
+            ram_cache_mb=None,
             no_verify=no_verify,
             sha256=sha256,
             verified_receipt=verified_receipt,
         )
-
-        t_chk0 = time.perf_counter()
-        _log_stage(f"running Tier 3 parity check: {vname}...")
-        chk_res = _run_python_worker(chk_args, verified_receipt=verified_receipt)
-        _log_stage(f"Tier 3 check {vname} finished in {time.perf_counter() - t_chk0:.1f}s (rc={chk_res.returncode})")
-        if not out_json.is_file():
+        t_ref0 = time.perf_counter()
+        _log_stage(
+            f"running Tier 3 uncached eager reference ({tag}, depth={tier3_depth}, use_triton={use_triton_ref})..."
+        )
+        ref_res = _run_python_worker(ref_args, verified_receipt=verified_receipt)
+        if ref_res.returncode != 0 or not ref_logits.is_file() or not ref_meta.is_file():
             raise RuntimeError(
-                f"Tier 3 check worker {vname} crashed (rc={chk_res.returncode}): "
-                f"{(chk_res.stderr or chk_res.stdout).strip()[-1000:]}"
+                f"Tier 3 eager reference worker ({tag}) failed (rc={ref_res.returncode}): "
+                f"{(ref_res.stderr or ref_res.stdout).strip()[-1000:]}"
             )
-        vdata = json.loads(out_json.read_text(encoding="utf-8"))
-        variant_results[vname] = vdata
-        if not vdata.get("passed", False):
-            all_passed = False
-            for fmsg in vdata.get("failures", []):
-                failures.append(f"[{vname}] {fmsg}")
-        vm = vdata.get("metrics", {})
-        if vm.get("max_abs_error") is not None:
-            worst_abs = max(worst_abs, float(vm["max_abs_error"]))
-        if vm.get("top1_agreement") is not None:
-            min_top1 = min(min_top1, float(vm["top1_agreement"]))
-        if vdata.get("reset_replay_error") is not None:
-            worst_reset = max(worst_reset, float(vdata["reset_replay_error"]))
-        venv = vdata.get("memory_envelope", {})
-        peak_vram = max(peak_vram, int(venv.get("peak_vram_bytes", 0)))
-        peak_rss = max(peak_rss, int(venv.get("peak_rss_bytes", 0)))
+        _log_stage(f"Tier 3 reference ({tag}) finished in {time.perf_counter() - t_ref0:.1f}s")
 
-    summary = {
-        "passed": all_passed,
+        variant_results: dict[str, dict[str, Any]] = {}
+        pass_ok = True
+        pass_failures: list[str] = []
+        worst_abs = 0.0
+        worst_reset = 0.0
+        min_top1 = 1.0
+        peak_vram = 0
+        peak_rss = 0
+
+        for policy, prefetch in variants:
+            vname = f"{policy}_prefetch_{'on' if prefetch else 'off'}"
+            out_json = work_dir / f"tier3-{tag}-{vname}.json"
+            chk_args = [
+                "--worker",
+                "tier3-check",
+                "--model",
+                str(model_path),
+                "--ref-logits",
+                str(ref_logits),
+                "--ref-meta",
+                str(ref_meta),
+                "--max-context",
+                str(max_context),
+                "--cache-policy",
+                policy,
+                "--out-json",
+                str(out_json),
+            ]
+            if capture_topk:
+                chk_args.extend(["--ref-topk", str(ref_topk)])
+            if not prefetch:
+                chk_args.append("--no-prefetch")
+            _append_common_worker_args(
+                chk_args,
+                device=device,
+                vram_cache_mb=vram_cache_mb,
+                ram_cache_mb=ram_cache_mb,
+                no_verify=no_verify,
+                sha256=sha256,
+                verified_receipt=verified_receipt,
+            )
+
+            t_chk0 = time.perf_counter()
+            _log_stage(f"running Tier 3 parity check: {tag}/{vname}...")
+            chk_res = _run_python_worker(chk_args, verified_receipt=verified_receipt)
+            _log_stage(
+                f"Tier 3 check {tag}/{vname} finished in {time.perf_counter() - t_chk0:.1f}s (rc={chk_res.returncode})"
+            )
+            if not out_json.is_file():
+                raise RuntimeError(
+                    f"Tier 3 check worker {tag}/{vname} crashed (rc={chk_res.returncode}): "
+                    f"{(chk_res.stderr or chk_res.stdout).strip()[-1000:]}"
+                )
+            vdata = json.loads(out_json.read_text(encoding="utf-8"))
+            variant_results[vname] = vdata
+            if not vdata.get("passed", False):
+                pass_ok = False
+                for fmsg in vdata.get("failures", []):
+                    pass_failures.append(f"[{vname}] {fmsg}")
+            vm = vdata.get("metrics", {})
+            if vm.get("max_abs_error") is not None:
+                worst_abs = max(worst_abs, float(vm["max_abs_error"]))
+            if vm.get("top1_agreement") is not None:
+                min_top1 = min(min_top1, float(vm["top1_agreement"]))
+            if vdata.get("reset_replay_error") is not None:
+                worst_reset = max(worst_reset, float(vdata["reset_replay_error"]))
+            venv = vdata.get("memory_envelope", {})
+            peak_vram = max(peak_vram, int(venv.get("peak_vram_bytes", 0)))
+            peak_rss = max(peak_rss, int(venv.get("peak_rss_bytes", 0)))
+
+        for tmp_f in (ref_logits, ref_topk):
+            if tmp_f.is_file():
+                tmp_f.unlink()
+
+        return {
+            "passed": pass_ok,
+            "failures": pass_failures,
+            "metrics": {
+                "all_finite": all(v.get("metrics", {}).get("all_finite", False) for v in variant_results.values()),
+                "top1_agreement": min_top1,
+                "max_abs_error": worst_abs,
+            },
+            "reset_replay_error": worst_reset,
+            "memory_envelope": check_memory_envelope(peak_vram_bytes=peak_vram, peak_rss_bytes=peak_rss),
+            "variants": variant_results,
+        }
+
+    rand_suite = _run_tier3_pass(
+        tag="random",
+        prompt_kind="random",
+        use_triton_ref=True,
+        capture_topk=False,
+        variants=all_variants,
+    )
+    real_suite = _run_tier3_pass(
+        tag="realtext",
+        prompt_kind="real_text",
+        use_triton_ref=True,
+        capture_topk=False,
+        variants=all_variants,
+    )
+    pt_suite = _run_tier3_pass(
+        tag="pytorch_triton_replay",
+        prompt_kind="random",
+        use_triton_ref=False,
+        capture_topk=True,
+        variants=(("lfu", True),),
+    )
+    pt_check = pt_suite["variants"]["lfu_prefetch_on"]
+
+    failures = list(rand_suite["failures"])
+    for fmsg in real_suite["failures"]:
+        failures.append(f"[real_text] {fmsg}")
+    for fmsg in pt_suite["failures"]:
+        failures.append(f"[pytorch_triton_replay] {fmsg}")
+
+    peak_vram = max(
+        int(rand_suite["memory_envelope"]["peak_vram_bytes"]),
+        int(real_suite["memory_envelope"]["peak_vram_bytes"]),
+        int(pt_suite["memory_envelope"]["peak_vram_bytes"]),
+    )
+    peak_rss = max(
+        int(rand_suite["memory_envelope"]["peak_rss_bytes"]),
+        int(real_suite["memory_envelope"]["peak_rss_bytes"]),
+        int(pt_suite["memory_envelope"]["peak_rss_bytes"]),
+    )
+    return {
+        "passed": bool(rand_suite["passed"]) and bool(real_suite["passed"]) and bool(pt_suite["passed"]),
         "failures": failures,
         "metrics": {
-            "all_finite": all(v.get("metrics", {}).get("all_finite", False) for v in variant_results.values()),
-            "top1_agreement": min_top1,
-            "max_abs_error": worst_abs,
+            "all_finite": bool(
+                rand_suite["metrics"]["all_finite"]
+                and real_suite["metrics"]["all_finite"]
+                and pt_suite["metrics"]["all_finite"]
+            ),
+            "top1_agreement": min(
+                float(rand_suite["metrics"]["top1_agreement"]),
+                float(real_suite["metrics"]["top1_agreement"]),
+                float(pt_suite["metrics"]["top1_agreement"]),
+            ),
+            "max_abs_error": max(
+                float(rand_suite["metrics"]["max_abs_error"]),
+                float(real_suite["metrics"]["max_abs_error"]),
+                float(pt_suite["metrics"]["max_abs_error"]),
+            ),
         },
-        "reset_replay_error": worst_reset,
+        "reset_replay_error": max(
+            float(rand_suite["reset_replay_error"]),
+            float(real_suite["reset_replay_error"]),
+            float(pt_suite["reset_replay_error"]),
+        ),
         "memory_envelope": check_memory_envelope(peak_vram_bytes=peak_vram, peak_rss_bytes=peak_rss),
-        "variants": variant_results,
+        "variants": rand_suite["variants"],
+        "real_text": real_suite,
+        "pytorch_triton_replay": pt_check,
     }
-    if ref_logits.is_file():
-        ref_logits.unlink()
-    return summary
 
 
 def _run_qwen4_timed_suite(
@@ -3524,6 +4010,10 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--break-router", action="store_true")
     parser.add_argument("--ref-meta", type=str)
     parser.add_argument("--out-ref", type=str)
+    parser.add_argument("--out-topk", type=str, default=None)
+    parser.add_argument("--no-triton", action="store_true")
+    parser.add_argument("--prompt-kind", choices=("random", "real_text"), default="random")
+    parser.add_argument("--corrupt-cached-slot", action="store_true")
     parser.add_argument("--out-json", required=True, type=str)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--max-context", type=int, default=4608)
