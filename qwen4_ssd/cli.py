@@ -639,7 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--llama-cpp-dir",
         type=Path,
         default=None,
-        help="Path to local CUDA llama.cpp checkout (default: /home/kiran/opt/llama.cpp).",
+        help="Path to local CUDA llama.cpp checkout (default: ~/opt/llama.cpp).",
     )
     bench.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     bench.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")

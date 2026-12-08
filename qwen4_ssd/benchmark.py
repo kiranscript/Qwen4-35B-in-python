@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .engine import Engine, EngineStats
     from .state import Qwen4State
 
-DEFAULT_LLAMA_CPP_DIR = Path("/home/kiran/opt/llama.cpp")
+DEFAULT_LLAMA_CPP_DIR = Path("~/opt/llama.cpp")
 MEMORY_ENVELOPE_VRAM_BYTES = 4 * 1024**3
 MEMORY_ENVELOPE_RAM_BYTES = 6 * 1024**3
 TIER2_MIN_COSINE_SIMILARITY = 0.995
@@ -1474,6 +1474,18 @@ def cgroup_memory_max_bytes(
     return min(limits) if limits else None
 
 
+def ac_power_online(power_root: Path = Path("/sys/class/power_supply")) -> bool | None:
+    """Return whether mains power is connected, or ``None`` when the host exposes no mains supply."""
+    states: list[bool] = []
+    for supply in power_root.glob("*"):
+        try:
+            if (supply / "type").read_text(encoding="utf-8").strip() == "Mains":
+                states.append((supply / "online").read_text(encoding="utf-8").strip() == "1")
+        except OSError:
+            continue
+    return any(states) if states else None
+
+
 def run_llama_bench_cells(
     name: str,
     command: Sequence[str],
@@ -1733,10 +1745,13 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
     t3env = t3.get("memory_envelope", {})
     cap = report.get("cgroup_memory_max_bytes")
     cap_text = f"{cap / 1024**2:.0f} MiB" if cap else "none"
+    power = report.get("ac_power", {}).values()
+    power_text = "BATTERY (timings understate speed)" if False in power else "mains" if True in power else "unknown"
 
     lines = [
         f"qwen4-ssd benchmark ({report.get('model', {}).get('path', 'unknown')})",
         f"Host memory cap (cgroup memory.max, all engines): {cap_text}",
+        f"Power: {power_text}",
         "",
         "Parity Gates:",
         (
@@ -3947,6 +3962,9 @@ def run_benchmark(
     if tier3_depth <= 0:
         raise ValueError(f"--tier3-depth must be positive, got {tier3_depth}.")
 
+    ac_at_start = ac_power_online()
+    if ac_at_start is False and not parity_only:
+        _log_stage("WARNING: running on battery; timed results will understate this machine's speed.")
     t_v0 = time.perf_counter()
     _log_stage("verifying GGUF and locating local CUDA llama.cpp...")
     resolved_model = resolve_gguf_path(model, expected_sha256=sha256, verify=not no_verify)
@@ -4107,6 +4125,7 @@ def run_benchmark(
                     parity_only=False,
                 )
 
+            report["ac_power"] = {"at_start": ac_at_start, "at_end": ac_power_online()}
             if persistent_out is not None:
                 (persistent_out / "benchmark-report.json").write_text(
                     json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"

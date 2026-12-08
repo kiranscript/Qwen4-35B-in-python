@@ -1615,3 +1615,16 @@ def test_cgroup_memory_max_reports_the_tightest_ancestor_limit(tmp_path: Path) -
     assert cgroup_memory_max_bytes(proc, tmp_path / "fs") == 3758096384
     (leaf / "memory.max").write_text("max\n", encoding="utf-8")
     assert cgroup_memory_max_bytes(proc, tmp_path / "fs") is None
+
+
+def test_ac_power_online_reads_only_mains_supplies(tmp_path: Path) -> None:
+    from qwen4_ssd.benchmark import ac_power_online
+
+    assert ac_power_online(tmp_path) is None
+    for name, kind, online in (("BAT1", "Battery", "1"), ("AC1", "Mains", "0")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "type").write_text(f"{kind}\n", encoding="utf-8")
+        (tmp_path / name / "online").write_text(f"{online}\n", encoding="utf-8")
+    assert ac_power_online(tmp_path) is False
+    (tmp_path / "AC1" / "online").write_text("1\n", encoding="utf-8")
+    assert ac_power_online(tmp_path) is True
