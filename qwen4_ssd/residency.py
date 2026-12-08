@@ -271,6 +271,9 @@ class ResidencyManager:
         self._decode_staging_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
         self._decode_staging_recorded = False
         self._pending_prefetches: dict[int, _PendingPrefetch] = {}
+        # RAM-tier slots that a queued host-to-GPU copy may still be reading.
+        self._ram_h2d_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
+        self._ram_slots_in_h2d: set[int] = set()
 
         self._vram_pool = _PoolIndex(self.vram_slots, cache_policy)
         self._ram_pool = _PoolIndex(self.ram_slots, cache_policy)
@@ -579,6 +582,18 @@ class ResidencyManager:
             )
         return self._eval_ref_slots(x_1d, slots, weights, down_quant_type, out_dtype=out_dtype)
 
+    def _mark_ram_reads(self, ram_slots: Sequence[int]) -> None:
+        """Remember RAM slots read by the copies just queued on the copy stream."""
+        if ram_slots and self._ram_h2d_done is not None and self._copy_stream is not None:
+            self._ram_h2d_done.record(self._copy_stream)
+            self._ram_slots_in_h2d.update(ram_slots)
+
+    def _wait_ram_reads(self) -> None:
+        if self._ram_slots_in_h2d:
+            assert self._ram_h2d_done is not None
+            self._ram_h2d_done.synchronize()
+            self._ram_slots_in_h2d.clear()
+
     def _sync_tier_transfers(
         self,
         pre_vram_slot: dict[ExpertKey, int],
@@ -600,6 +615,8 @@ class ResidencyManager:
                     self._ram_d2h_done.synchronize()
                     self._ram_d2h_recorded = False
                 synced_d2h = True
+                if r_slot in self._ram_slots_in_h2d:
+                    self._wait_ram_reads()
                 self.ram_tier[r_slot].copy_(cpu_buf)
             elif key in staged_idx_by_key:
                 self.ram_tier[r_slot].copy_(self.staging[staged_idx_by_key[key]], non_blocking=self._is_cuda)
@@ -646,6 +663,7 @@ class ResidencyManager:
 
         staged_idx_by_key: dict[ExpertKey, int] = {}
         miss_sources: list[tuple[int, torch.Tensor]] = []
+        ram_slots_read: list[int] = []
         nvme_miss_keys: list[ExpertKey] = []
         unique_miss_order: list[ExpertKey] = []
         access_records: dict[ExpertKey, tuple[float, int]] = {}
@@ -664,6 +682,7 @@ class ResidencyManager:
 
             if key in pre_ram_slot:
                 self.ram_hits += 1
+                self._ram_pool.touch(key, score, seq)
             else:
                 self.nvme_misses += 1
 
@@ -673,6 +692,7 @@ class ResidencyManager:
                 unique_miss_order.append(key)
                 if key in pre_ram_slot:
                     miss_sources.append((s_idx, self.ram_tier[pre_ram_slot[key]]))
+                    ram_slots_read.append(pre_ram_slot[key])
                 elif key in prefetched:
                     self.prefetch_hits += 1
                     used_prefetch_hit = True
@@ -696,6 +716,7 @@ class ResidencyManager:
                 with torch.cuda.stream(self._copy_stream):
                     for s_idx, cpu_src in miss_sources:
                         self.staging[s_idx].copy_(cpu_src, non_blocking=True)
+                    self._mark_ram_reads(ram_slots_read)
                     if demand_bufs and self._demand_copy_done is not None:
                         self._demand_copy_done.record(self._copy_stream)
                         self._demand_copy_recorded = True
@@ -853,7 +874,6 @@ class ResidencyManager:
             k: pre_ram_slot[k] for k, _, _ in stream_items if k in pre_ram_slot
         }
         evicted_pending_ram: dict[ExpertKey, torch.Tensor] = {}
-        in_flight_ram_reads: dict[int, torch.cuda.Event] = {}
 
         for chunk_idx, chunk in enumerate(chunks):
             assert next_io is not None
@@ -897,8 +917,7 @@ class ResidencyManager:
                         self.staging[s_idx].copy_(cpu_src, non_blocking=True)
                     self._conveyor_h2d_done[buf_idx].record(self._copy_stream)
                     self._conveyor_h2d_recorded[buf_idx] = True
-                for r_slot in ram_slots_read:
-                    in_flight_ram_reads[r_slot] = self._conveyor_h2d_done[buf_idx]
+                    self._mark_ram_reads(ram_slots_read)
                 compute_stream.wait_event(self._conveyor_h2d_done[buf_idx])
             else:
                 for s_idx, cpu_src in chunk_sources:
@@ -924,13 +943,6 @@ class ResidencyManager:
                     evicted_pending_ram[pkey] = self.ram_tier[old_r_slot].clone()
                     del pending_ram_keys[pkey]
 
-            if self._is_cuda and in_flight_ram_reads:
-                for rkey, r_slot in self._ram_pool.slots.items():
-                    if cur_pre_ram.get(rkey) != r_slot and (rkey in demand_bufs or rkey in prefetched):
-                        ev = in_flight_ram_reads.pop(r_slot, None)
-                        if ev is not None:
-                            ev.synchronize()
-
             self._sync_tier_transfers(cur_pre_vram, cur_pre_ram, staged_idx_by_key, demand_bufs, prefetched)
             if self._is_cuda:
                 assert compute_stream is not None
@@ -955,6 +967,7 @@ class ResidencyManager:
         self._conveyor_h2d_recorded = [False, False]
         self._conveyor_compute_recorded = [False, False]
         self._decode_staging_recorded = False
+        self._wait_ram_reads()
         self.vram_hits = 0
         self.ram_hits = 0
         self.nvme_misses = 0
@@ -963,6 +976,7 @@ class ResidencyManager:
 
     def clear_cache(self) -> None:
         self._drain_pending_prefetch(record_stats=False)
+        self._wait_ram_reads()
         self._vram_pool.clear()
         self._ram_pool.clear()
         self._freq.clear()
