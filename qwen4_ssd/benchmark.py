@@ -1640,6 +1640,82 @@ def _per_token_diff_rows(actual: np.ndarray, ref: np.ndarray) -> list[dict[str, 
     return rows
 
 
+def _attach_layer_trace_hooks(
+    model: Any,
+    prefix: str,
+    trace_buf: dict[str, dict[int, list[np.ndarray]]],
+) -> list[Any]:
+    import torch
+    import torch.nn.functional as F
+
+    hooks: list[Any] = []
+    for l_idx, layer_mod in enumerate(model.layers):
+        mlp_in_list = trace_buf[f"{prefix}_mlp_in"].setdefault(l_idx, [])
+        mlp_out_list = trace_buf[f"{prefix}_mlp_out"].setdefault(l_idx, [])
+        layer_out_list = trace_buf[f"{prefix}_layer_out"].setdefault(l_idx, [])
+        attn_out_list = trace_buf[f"{prefix}_attn_out"].setdefault(l_idx, [])
+        topk_list = trace_buf[f"{prefix}_topk"].setdefault(l_idx, [])
+        margin_list = trace_buf[f"{prefix}_margin9"].setdefault(l_idx, [])
+        ple_out_list = trace_buf[f"{prefix}_ple_out"].setdefault(l_idx, [])
+        ple_in_list = trace_buf[f"{prefix}_ple_emb"].setdefault(l_idx, [])
+
+        def _mlp_hook(
+            mod: Any,
+            inputs: tuple[Any, ...],
+            output: Any,
+            in_dst: list[np.ndarray] = mlp_in_list,
+            out_dst: list[np.ndarray] = mlp_out_list,
+            topk_dst: list[np.ndarray] = topk_list,
+            margin_dst: list[np.ndarray] = margin_list,
+        ) -> None:
+            x_in = inputs[0].detach()
+            in_dst.append(x_in.float().cpu().numpy())
+            out_dst.append(output.detach().float().cpu().numpy())
+            logits = mod.gate(x_in.to(mod.gate.weight.dtype))
+            probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+            k9 = min(9, int(probs.shape[-1]))
+            tw, ti = torch.topk(probs, k9, dim=-1)
+            topk_dst.append(ti[:, : min(8, k9)].to(torch.int32).cpu().numpy())
+            gap = (tw[:, 7] - tw[:, 8]) if k9 >= 9 else torch.zeros((int(tw.shape[0]),), dtype=torch.float32)
+            margin_dst.append(gap.float().cpu().numpy())
+
+        def _layer_hook(
+            _mod: Any,
+            _inputs: tuple[Any, ...],
+            output: Any,
+            dst: list[np.ndarray] = layer_out_list,
+        ) -> None:
+            dst.append(output.detach().float().cpu().numpy())
+
+        def _attn_hook(
+            _mod: Any,
+            _inputs: tuple[Any, ...],
+            output: Any,
+            dst: list[np.ndarray] = attn_out_list,
+        ) -> None:
+            dst.append(output.detach().float().cpu().numpy())
+
+        hooks.append(cast(Any, layer_mod).mlp.register_forward_hook(_mlp_hook))
+        hooks.append(cast(Any, layer_mod).register_forward_hook(_layer_hook))
+        attn_sub = getattr(layer_mod, "linear_attn", None) or getattr(layer_mod, "self_attn", None)
+        if attn_sub is not None:
+            hooks.append(cast(Any, attn_sub).register_forward_hook(_attn_hook))
+        ple_sub = getattr(layer_mod, "ple", None)
+        if ple_sub is not None:
+            def _ple_hook(
+                _mod: Any,
+                inputs: tuple[Any, ...],
+                output: Any,
+                emb_dst: list[np.ndarray] = ple_in_list,
+                out_dst: list[np.ndarray] = ple_out_list,
+            ) -> None:
+                emb_dst.append(inputs[1].detach().float().cpu().numpy())
+                out_dst.append(output.detach().float().cpu().numpy())
+
+            hooks.append(cast(Any, ple_sub).register_forward_hook(_ple_hook))
+    return hooks
+
+
 def _worker_tier2_diag(args: argparse.Namespace) -> int:
     import torch
 
@@ -1671,6 +1747,7 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
             raise ValueError(f"--prompt-indices out of range: {idx} (n_prompts={len(prompts)})")
 
     compare_data = np.load(args.compare_npz) if args.compare_npz else None
+    trace_layers = bool(getattr(args, "trace_layers", False))
     total_tokens = sum(len(p["tokens"]) for p in prompts)
     offsets: list[int] = []
     cur = 0
@@ -1678,8 +1755,9 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
         offsets.append(cur)
         cur += len(p["tokens"])
 
+    diag_dtype = torch.float32 if getattr(args, "diag_dtype", "bfloat16") == "float32" else torch.bfloat16
     _log_stage(
-        f"tier2-diag start mode={args.diag_mode} triton={use_triton} residency={residency} "
+        f"tier2-diag start mode={args.diag_mode} dtype={diag_dtype} triton={use_triton} residency={residency} "
         f"vram_cache_mb={args.vram_cache_mb} ram_cache_mb={args.ram_cache_mb}"
     )
     t_load0 = time.perf_counter()
@@ -1690,7 +1768,7 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
         load_gguf(
             args.model,
             device=device,
-            dtype=torch.bfloat16,
+            dtype=diag_dtype,
             max_seq_len=args.max_context,
             use_triton=use_triton,
             residency=residency,
@@ -1730,34 +1808,64 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
             p_ref = ref_all[offsets[p_idx] : offsets[p_idx] + n_tok]
 
             _log_stage(f"tier2-diag prompt={p_idx} ({p['name']}) n_tok={n_tok} running decode...")
-            engine.reset()
-            dec_rows: list[np.ndarray] = []
-            for ti, tok in enumerate(toks):
-                t_step = time.perf_counter()
-                row = engine.decode_step(tok).float().cpu().numpy()
-                dec_rows.append(row)
-                r0 = _per_token_diff_rows(row[None, :], p_ref[ti : ti + 1])[0]
-                _log_stage(
-                    f"tier2-diag p={p_idx} dec tok[{ti:2d}]={tok} ({time.perf_counter() - t_step:.2f}s) "
-                    f"cos={r0['cosine_similarity']:.6f} max_abs={r0['max_abs_error']:.3f} "
-                    f"top1={r0['actual_top1_id']} vs {r0['ref_top1_id']} (eq={r0['top1_match']})"
+            trace_buf: dict[str, dict[int, list[np.ndarray]]] = {
+                "dec_mlp_in": {},
+                "dec_mlp_out": {},
+                "dec_layer_out": {},
+                "dec_attn_out": {},
+                "dec_topk": {},
+                "dec_margin9": {},
+                "dec_ple_out": {},
+                "dec_ple_emb": {},
+                "pre_mlp_in": {},
+                "pre_mlp_out": {},
+                "pre_layer_out": {},
+                "pre_attn_out": {},
+                "pre_topk": {},
+                "pre_margin9": {},
+                "pre_ple_out": {},
+                "pre_ple_emb": {},
+            }
+            hooks: list[Any] = _attach_layer_trace_hooks(model, "dec", trace_buf) if trace_layers else []
+            try:
+                engine.reset()
+                dec_rows: list[np.ndarray] = []
+                for ti, tok in enumerate(toks):
+                    t_step = time.perf_counter()
+                    row = engine.decode_step(tok).float().cpu().numpy()
+                    dec_rows.append(row)
+                    r0 = _per_token_diff_rows(row[None, :], p_ref[ti : ti + 1])[0]
+                    _log_stage(
+                        f"tier2-diag p={p_idx} dec tok[{ti:2d}]={tok} ({time.perf_counter() - t_step:.2f}s) "
+                        f"cos={r0['cosine_similarity']:.6f} max_abs={r0['max_abs_error']:.3f} "
+                        f"top1={r0['actual_top1_id']} vs {r0['ref_top1_id']} (eq={r0['top1_match']})"
+                    )
+                p_dec = np.stack(dec_rows, axis=0)
+
+                for hk in hooks:
+                    hk.remove()
+                hooks.clear()
+
+                split = max(1, n_tok // 2)
+                _log_stage(f"tier2-diag prompt={p_idx} running prefill_plus_decode split={split}...")
+                engine.reset()
+                pre_part = engine.prefill(toks[:split], chunk_size=prefill_chunk).float().cpu().numpy()
+                dec_part = (
+                    np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks[split:]], axis=0)
+                    if split < n_tok
+                    else np.empty((0, vocab_size), dtype=np.float32)
                 )
-            p_dec = np.stack(dec_rows, axis=0)
+                p_pre_dec = np.concatenate([pre_part, dec_part], axis=0)
 
-            split = max(1, n_tok // 2)
-            _log_stage(f"tier2-diag prompt={p_idx} running prefill_plus_decode split={split}...")
-            engine.reset()
-            pre_part = engine.prefill(toks[:split], chunk_size=prefill_chunk).float().cpu().numpy()
-            dec_part = (
-                np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks[split:]], axis=0)
-                if split < n_tok
-                else np.empty((0, vocab_size), dtype=np.float32)
-            )
-            p_pre_dec = np.concatenate([pre_part, dec_part], axis=0)
+                if trace_layers:
+                    hooks.extend(_attach_layer_trace_hooks(model, "pre", trace_buf))
 
-            _log_stage(f"tier2-diag prompt={p_idx} running full_prefill...")
-            engine.reset()
-            p_full_pre = engine.prefill(toks, chunk_size=prefill_chunk).float().cpu().numpy()
+                _log_stage(f"tier2-diag prompt={p_idx} running full_prefill...")
+                engine.reset()
+                p_full_pre = engine.prefill(toks, chunk_size=prefill_chunk).float().cpu().numpy()
+            finally:
+                for hk in hooks:
+                    hk.remove()
 
             dec_vs_ref_rows = _per_token_diff_rows(p_dec, p_ref)
             pre_vs_ref_rows = _per_token_diff_rows(p_full_pre, p_ref)
@@ -1803,6 +1911,70 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
                     p_entry["prefill_vs_compare_summary"] = compute_logit_parity_metrics(p_full_pre, cmp_pre)
                     p_entry["per_token"]["prefill_vs_compare"] = _per_token_diff_rows(p_full_pre, cmp_pre)
 
+            if trace_layers:
+                num_layers = len(model.layers)
+                layer_diffs: list[dict[str, Any]] = []
+                for l_idx in range(num_layers):
+                    d_in = np.concatenate(trace_buf["dec_mlp_in"][l_idx], axis=0)
+                    p_in = np.concatenate(trace_buf["pre_mlp_in"][l_idx], axis=0)
+                    d_mo = np.concatenate(trace_buf["dec_mlp_out"][l_idx], axis=0)
+                    p_mo = np.concatenate(trace_buf["pre_mlp_out"][l_idx], axis=0)
+                    d_lo = np.concatenate(trace_buf["dec_layer_out"][l_idx], axis=0)
+                    p_lo = np.concatenate(trace_buf["pre_layer_out"][l_idx], axis=0)
+                    pd_in_per_tok = [float(np.max(np.abs(p_in[t] - d_in[t]))) for t in range(n_tok)]
+                    pd_mo_per_tok = [float(np.max(np.abs(p_mo[t] - d_mo[t]))) for t in range(n_tok)]
+                    pd_lo_per_tok = [float(np.max(np.abs(p_lo[t] - d_lo[t]))) for t in range(n_tok)]
+                    entry_l: dict[str, Any] = {
+                        "layer": l_idx,
+                        "pre_vs_dec_mlp_in_max": pd_in_per_tok,
+                        "pre_vs_dec_mlp_out_max": pd_mo_per_tok,
+                        "pre_vs_dec_layer_out_max": pd_lo_per_tok,
+                    }
+                    if compare_data is not None and f"p{p_idx}_l{l_idx}_dec_mlp_in" in compare_data:
+                        c_di = compare_data[f"p{p_idx}_l{l_idx}_dec_mlp_in"]
+                        c_do = compare_data[f"p{p_idx}_l{l_idx}_dec_mlp_out"]
+                        c_dl = compare_data[f"p{p_idx}_l{l_idx}_dec_layer_out"]
+                        entry_l["dec_vs_cmp_mlp_in_max"] = [
+                            float(np.max(np.abs(d_in[t] - c_di[t]))) for t in range(n_tok)
+                        ]
+                        entry_l["dec_vs_cmp_mlp_out_max"] = [
+                            float(np.max(np.abs(d_mo[t] - c_do[t]))) for t in range(n_tok)
+                        ]
+                        entry_l["dec_vs_cmp_layer_out_max"] = [
+                            float(np.max(np.abs(d_lo[t] - c_dl[t]))) for t in range(n_tok)
+                        ]
+                    layer_diffs.append(entry_l)
+                    if args.out_logits:
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_mlp_in"] = d_in.astype("<f4")
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_mlp_out"] = d_mo.astype("<f4")
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_layer_out"] = d_lo.astype("<f4")
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_attn_out"] = np.concatenate(
+                            trace_buf["dec_attn_out"][l_idx], axis=0
+                        ).astype("<f4")
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_topk"] = np.concatenate(
+                            trace_buf["dec_topk"][l_idx], axis=0
+                        ).astype("<i4")
+                        saved_arrays[f"p{p_idx}_l{l_idx}_dec_margin9"] = np.concatenate(
+                            trace_buf["dec_margin9"][l_idx], axis=0
+                        ).astype("<f4")
+                        if trace_buf["dec_ple_out"].get(l_idx):
+                            saved_arrays[f"p{p_idx}_l{l_idx}_dec_ple_out"] = np.concatenate(
+                                trace_buf["dec_ple_out"][l_idx], axis=0
+                            ).astype("<f4")
+                            saved_arrays[f"p{p_idx}_l{l_idx}_dec_ple_emb"] = np.concatenate(
+                                trace_buf["dec_ple_emb"][l_idx], axis=0
+                            ).astype("<f4")
+                p_entry["layer_trace"] = layer_diffs
+                first_pd = next(
+                    (
+                        ld["layer"]
+                        for ld in layer_diffs
+                        if max(ld["pre_vs_dec_layer_out_max"]) > 0.05
+                    ),
+                    None,
+                )
+                _log_stage(f"tier2-diag p={p_idx} first layer pre_vs_dec > 0.05: {first_pd}")
+
             prompt_reports.append(p_entry)
             if args.out_logits:
                 saved_arrays[f"p{p_idx}_dec"] = p_dec.astype("<f4")
@@ -1816,6 +1988,7 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
 
     report = {
         "diag_mode": args.diag_mode,
+        "diag_dtype": getattr(args, "diag_dtype", "bfloat16"),
         "use_triton": use_triton,
         "residency": residency,
         "prompts": prompt_reports,
@@ -2584,6 +2757,8 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--out-logits", type=str, default=None)
     parser.add_argument("--compare-npz", type=str, default=None)
+    parser.add_argument("--trace-layers", action="store_true")
+    parser.add_argument("--diag-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     args = parser.parse_args(argv)
 
     if args.worker == "tier2":

@@ -1042,6 +1042,85 @@ def test_tier2_diag_worker_paths_and_npz_diff(tmp_path: Path, monkeypatch: pytes
     assert p0["decode_vs_compare_summary"]["min_cosine_similarity"] > 0.99999
     assert p0["prefill_vs_compare_summary"]["min_cosine_similarity"] > 0.99999
 
+    trace_eager_json = tmp_path / "trace_eager_fp32.json"
+    trace_eager_npz = tmp_path / "trace_eager_fp32.npz"
+    rc_trace_eager = _worker_main(
+        [
+            "--worker",
+            "tier2-diag",
+            "--diag-mode",
+            "eager_pytorch",
+            "--diag-dtype",
+            "float32",
+            "--trace-layers",
+            "--model",
+            str(gguf_path),
+            "--prompts-json",
+            str(prompts_json),
+            "--ref-logits",
+            str(ref_path),
+            "--device",
+            "cpu",
+            "--max-context",
+            "32",
+            "--prompt-indices",
+            "0",
+            "--max-tokens",
+            "4",
+            "--no-verify",
+            "--out-logits",
+            str(trace_eager_npz),
+            "--out-json",
+            str(trace_eager_json),
+        ]
+    )
+    assert rc_trace_eager == 0
+    trace_cached_json = tmp_path / "trace_cached_fp32.json"
+    rc_trace_cached = _worker_main(
+        [
+            "--worker",
+            "tier2-diag",
+            "--diag-mode",
+            "cached_pytorch",
+            "--diag-dtype",
+            "float32",
+            "--trace-layers",
+            "--model",
+            str(gguf_path),
+            "--prompts-json",
+            str(prompts_json),
+            "--ref-logits",
+            str(ref_path),
+            "--device",
+            "cpu",
+            "--max-context",
+            "32",
+            "--ram-cache-mb",
+            "0.25",
+            "--vram-cache-mb",
+            "0.25",
+            "--prompt-indices",
+            "0",
+            "--max-tokens",
+            "4",
+            "--no-verify",
+            "--compare-npz",
+            str(trace_eager_npz),
+            "--out-json",
+            str(trace_cached_json),
+        ]
+    )
+    assert rc_trace_cached == 0
+    trace_rep = json.loads(trace_cached_json.read_text(encoding="utf-8"))
+    assert trace_rep["diag_dtype"] == "float32"
+    layer_trace = trace_rep["prompts"][0]["layer_trace"]
+    assert len(layer_trace) > 0
+    assert max(max(entry["dec_vs_cmp_layer_out_max"]) for entry in layer_trace) < 1e-4
+    with np.load(trace_eager_npz) as trace_z:
+        assert "p0_l0_dec_topk" in trace_z
+        assert "p0_l0_dec_margin9" in trace_z
+        assert trace_z["p0_l0_dec_mlp_in"].dtype == np.float32
+
 
 
 
