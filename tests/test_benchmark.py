@@ -945,6 +945,105 @@ def test_verified_stat_token_and_receipt_behavior(tmp_path: Path, monkeypatch: p
         loader_mod.resolve_gguf_path(pinned_named, verify=False, _verified_stat_token=token)
 
 
+def test_tier2_diag_worker_paths_and_npz_diff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import numpy as np
+
+    from qwen4_ssd.benchmark import _worker_main
+
+    gguf_path = tmp_path / "tiny_diag.gguf"
+    _write_tiny_benchmark_gguf(gguf_path, seed=31)
+    prompts = [
+        {"name": "p0", "tokens": [3, 7, 11, 2, 15]},
+        {"name": "p1", "tokens": [4, 8, 12, 16, 20]},
+    ]
+    prompts_json = tmp_path / "prompts.json"
+    prompts_json.write_text(json.dumps(prompts), encoding="utf-8")
+
+    # Build a synthetic ref logits file matching total_tokens (10 x 64 float32).
+    rng = np.random.default_rng(7)
+    ref_arr = rng.normal(size=(10, 64)).astype("<f4")
+    ref_path = tmp_path / "ref.f32"
+    ref_path.write_bytes(ref_arr.tobytes())
+
+    monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
+    eager_json = tmp_path / "eager.json"
+    eager_npz = tmp_path / "eager.npz"
+    rc_eager = _worker_main(
+        [
+            "--worker",
+            "tier2-diag",
+            "--diag-mode",
+            "eager_pytorch",
+            "--model",
+            str(gguf_path),
+            "--prompts-json",
+            str(prompts_json),
+            "--ref-logits",
+            str(ref_path),
+            "--device",
+            "cpu",
+            "--max-context",
+            "32",
+            "--prompt-indices",
+            "0",
+            "--max-tokens",
+            "4",
+            "--no-verify",
+            "--out-logits",
+            str(eager_npz),
+            "--out-json",
+            str(eager_json),
+        ]
+    )
+    assert rc_eager == 0
+    assert eager_npz.is_file()
+
+    cached_json = tmp_path / "cached.json"
+    rc_cached = _worker_main(
+        [
+            "--worker",
+            "tier2-diag",
+            "--diag-mode",
+            "cached_pytorch",
+            "--model",
+            str(gguf_path),
+            "--prompts-json",
+            str(prompts_json),
+            "--ref-logits",
+            str(ref_path),
+            "--device",
+            "cpu",
+            "--max-context",
+            "32",
+            "--ram-cache-mb",
+            "0.25",
+            "--vram-cache-mb",
+            "0.25",
+            "--prompt-indices",
+            "0",
+            "--max-tokens",
+            "4",
+            "--no-verify",
+            "--compare-npz",
+            str(eager_npz),
+            "--out-json",
+            str(cached_json),
+        ]
+    )
+    assert rc_cached == 0
+    report = json.loads(cached_json.read_text(encoding="utf-8"))
+    assert report["diag_mode"] == "cached_pytorch"
+    assert len(report["prompts"]) == 1
+    p0 = report["prompts"][0]
+    assert len(p0["per_token"]["decode_vs_ref"]) == 4
+    assert len(p0["per_token"]["prefill_vs_decode"]) == 4
+    assert p0["decode_vs_compare_summary"]["min_cosine_similarity"] > 0.99999
+    assert p0["prefill_vs_compare_summary"]["min_cosine_similarity"] > 0.99999
+
+
+
 
 
 

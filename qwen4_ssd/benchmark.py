@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean, median
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -1620,6 +1620,218 @@ def _worker_tier2(args: argparse.Namespace) -> int:
     return 0 if overall_gate["passed"] else 1
 
 
+def _per_token_diff_rows(actual: np.ndarray, ref: np.ndarray) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for i in range(int(actual.shape[0])):
+        row_m = compute_logit_parity_metrics(actual[i : i + 1], ref[i : i + 1])
+        det = row_m["worst_token_detail"]
+        rows.append(
+            {
+                "pos": i,
+                "cosine_similarity": float(row_m["min_cosine_similarity"]),
+                "max_abs_error": float(det["max_abs_error"]),
+                "kl_div": float(det["kl_div"]),
+                "ref_top1_id": int(det["ref_top1_id"]),
+                "actual_top1_id": int(det["actual_top1_id"]),
+                "top1_match": bool(det["ref_top1_id"] == det["actual_top1_id"]),
+                "ref_margin": float(det["ref_margin"]),
+            }
+        )
+    return rows
+
+
+def _worker_tier2_diag(args: argparse.Namespace) -> int:
+    import torch
+
+    from .engine import Engine
+    from .loader import load_gguf
+
+    prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
+    ref_raw = Path(args.ref_logits).read_bytes()
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
+    verified_token = _load_verified_stat_token(args)
+
+    diag_modes = {
+        "cached_triton": (True, True),
+        "cached_pytorch": (False, True),
+        "eager_triton": (True, False),
+        "eager_pytorch": (False, False),
+    }
+    use_triton, residency = diag_modes[args.diag_mode]
+    prefetch = (not args.no_prefetch) and residency
+
+    selected_indices = (
+        [int(x.strip()) for x in args.prompt_indices.split(",") if x.strip()]
+        if args.prompt_indices
+        else list(range(len(prompts)))
+    )
+    for idx in selected_indices:
+        if idx < 0 or idx >= len(prompts):
+            raise ValueError(f"--prompt-indices out of range: {idx} (n_prompts={len(prompts)})")
+
+    compare_data = np.load(args.compare_npz) if args.compare_npz else None
+    total_tokens = sum(len(p["tokens"]) for p in prompts)
+    offsets: list[int] = []
+    cur = 0
+    for p in prompts:
+        offsets.append(cur)
+        cur += len(p["tokens"])
+
+    _log_stage(
+        f"tier2-diag start mode={args.diag_mode} triton={use_triton} residency={residency} "
+        f"vram_cache_mb={args.vram_cache_mb} ram_cache_mb={args.ram_cache_mb}"
+    )
+    t_load0 = time.perf_counter()
+    saved_arrays: dict[str, np.ndarray] = {}
+    prompt_reports: list[dict[str, Any]] = []
+
+    with (
+        load_gguf(
+            args.model,
+            device=device,
+            dtype=torch.bfloat16,
+            max_seq_len=args.max_context,
+            use_triton=use_triton,
+            residency=residency,
+            verify=not args.no_verify,
+            expected_sha256=args.sha256,
+            _verified_stat_token=verified_token,
+        ) as model,
+        Engine(
+            model,
+            max_seq_len=args.max_context,
+            residency=residency,
+            vram_cache_mb=args.vram_cache_mb,
+            ram_cache_mb=args.ram_cache_mb,
+            cache_policy=args.cache_policy,
+            prefetch=prefetch,
+        ) as engine,
+    ):
+        vocab_size = model.config.vocab_size
+        expected_bytes = total_tokens * vocab_size * 4
+        if len(ref_raw) != expected_bytes:
+            raise RuntimeError(
+                f"llama-logits output byte size mismatch: expected {expected_bytes}, got {len(ref_raw)}."
+            )
+        ref_all = np.frombuffer(ref_raw, dtype="<f4").reshape(total_tokens, vocab_size)
+        slots_info = (
+            f"vram_slots={engine.residency.vram_slots} ram_slots={engine.residency.ram_slots}"
+            if engine.residency is not None
+            else "residency=off"
+        )
+        _log_stage(f"tier2-diag loaded in {time.perf_counter() - t_load0:.1f}s ({slots_info})")
+
+        for p_idx in selected_indices:
+            p = prompts[p_idx]
+            full_toks = [int(t) for t in p["tokens"]]
+            n_tok = len(full_toks) if args.max_tokens is None else min(len(full_toks), int(args.max_tokens))
+            toks = full_toks[:n_tok]
+            p_ref = ref_all[offsets[p_idx] : offsets[p_idx] + n_tok]
+
+            _log_stage(f"tier2-diag prompt={p_idx} ({p['name']}) n_tok={n_tok} running decode...")
+            engine.reset()
+            dec_rows: list[np.ndarray] = []
+            for ti, tok in enumerate(toks):
+                t_step = time.perf_counter()
+                row = engine.decode_step(tok).float().cpu().numpy()
+                dec_rows.append(row)
+                r0 = _per_token_diff_rows(row[None, :], p_ref[ti : ti + 1])[0]
+                _log_stage(
+                    f"tier2-diag p={p_idx} dec tok[{ti:2d}]={tok} ({time.perf_counter() - t_step:.2f}s) "
+                    f"cos={r0['cosine_similarity']:.6f} max_abs={r0['max_abs_error']:.3f} "
+                    f"top1={r0['actual_top1_id']} vs {r0['ref_top1_id']} (eq={r0['top1_match']})"
+                )
+            p_dec = np.stack(dec_rows, axis=0)
+
+            split = max(1, n_tok // 2)
+            _log_stage(f"tier2-diag prompt={p_idx} running prefill_plus_decode split={split}...")
+            engine.reset()
+            pre_part = engine.prefill(toks[:split], chunk_size=prefill_chunk).float().cpu().numpy()
+            dec_part = (
+                np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks[split:]], axis=0)
+                if split < n_tok
+                else np.empty((0, vocab_size), dtype=np.float32)
+            )
+            p_pre_dec = np.concatenate([pre_part, dec_part], axis=0)
+
+            _log_stage(f"tier2-diag prompt={p_idx} running full_prefill...")
+            engine.reset()
+            p_full_pre = engine.prefill(toks, chunk_size=prefill_chunk).float().cpu().numpy()
+
+            dec_vs_ref_rows = _per_token_diff_rows(p_dec, p_ref)
+            pre_vs_ref_rows = _per_token_diff_rows(p_full_pre, p_ref)
+            pre_dec_vs_ref_rows = _per_token_diff_rows(p_pre_dec, p_ref)
+            pre_vs_dec_rows = _per_token_diff_rows(p_full_pre, p_dec)
+            pre_dec_vs_dec_rows = _per_token_diff_rows(p_pre_dec, p_dec)
+
+            for ti in range(n_tok):
+                _log_stage(
+                    f"tier2-diag p={p_idx} summary[{ti:2d}] "
+                    f"dec_ref={dec_vs_ref_rows[ti]['cosine_similarity']:.5f} "
+                    f"pre_ref={pre_vs_ref_rows[ti]['cosine_similarity']:.5f} "
+                    f"pre_dec={pre_vs_dec_rows[ti]['cosine_similarity']:.5f} "
+                    f"(max_abs_pd={pre_vs_dec_rows[ti]['max_abs_error']:.4f}, "
+                    f"eq_pd={pre_vs_dec_rows[ti]['top1_match']})"
+                )
+
+            p_entry: dict[str, Any] = {
+                "prompt_index": p_idx,
+                "name": p["name"],
+                "tokens": toks,
+                "decode_vs_ref_summary": compute_logit_parity_metrics(p_dec, p_ref),
+                "prefill_vs_ref_summary": compute_logit_parity_metrics(p_full_pre, p_ref),
+                "prefill_plus_decode_vs_ref_summary": compute_logit_parity_metrics(p_pre_dec, p_ref),
+                "prefill_vs_decode_summary": compute_logit_parity_metrics(p_full_pre, p_dec),
+                "per_token": {
+                    "decode_vs_ref": dec_vs_ref_rows,
+                    "prefill_vs_ref": pre_vs_ref_rows,
+                    "prefill_plus_decode_vs_ref": pre_dec_vs_ref_rows,
+                    "prefill_vs_decode": pre_vs_dec_rows,
+                    "prefill_plus_decode_vs_decode": pre_dec_vs_dec_rows,
+                },
+            }
+            if compare_data is not None:
+                dec_key = f"p{p_idx}_dec"
+                pre_key = f"p{p_idx}_pre"
+                if dec_key in compare_data:
+                    cmp_dec = compare_data[dec_key][:n_tok]
+                    p_entry["decode_vs_compare_summary"] = compute_logit_parity_metrics(p_dec, cmp_dec)
+                    p_entry["per_token"]["decode_vs_compare"] = _per_token_diff_rows(p_dec, cmp_dec)
+                if pre_key in compare_data:
+                    cmp_pre = compare_data[pre_key][:n_tok]
+                    p_entry["prefill_vs_compare_summary"] = compute_logit_parity_metrics(p_full_pre, cmp_pre)
+                    p_entry["per_token"]["prefill_vs_compare"] = _per_token_diff_rows(p_full_pre, cmp_pre)
+
+            prompt_reports.append(p_entry)
+            if args.out_logits:
+                saved_arrays[f"p{p_idx}_dec"] = p_dec.astype("<f4")
+                saved_arrays[f"p{p_idx}_pre_dec"] = p_pre_dec.astype("<f4")
+                saved_arrays[f"p{p_idx}_pre"] = p_full_pre.astype("<f4")
+
+        mem = _collect_memory_usage(engine.device)
+
+    if args.out_logits:
+        cast(Any, np.savez)(args.out_logits, **saved_arrays)
+
+    report = {
+        "diag_mode": args.diag_mode,
+        "use_triton": use_triton,
+        "residency": residency,
+        "prompts": prompt_reports,
+        "memory_envelope": check_memory_envelope(
+            peak_vram_bytes=mem["peak_vram_bytes"],
+            peak_rss_bytes=mem["peak_rss_bytes"],
+        ),
+    }
+    Path(args.out_json).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    _log_stage(
+        f"tier2-diag done peak_vram={report['memory_envelope']['peak_vram_mib']:.1f} MiB "
+        f"peak_rss={report['memory_envelope']['peak_rss_mib']:.1f} MiB"
+    )
+    return 0
+
+
 def _run_tier3_sequence(
     engine: Engine,
     d0_tokens: Sequence[int],
@@ -2339,7 +2551,11 @@ def run_benchmark(
 
 def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Internal isolated worker for qwen4-ssd benchmark.")
-    parser.add_argument("--worker", required=True, choices=("tier2", "tier3-ref", "tier3-check", "bench-qwen4"))
+    parser.add_argument(
+        "--worker",
+        required=True,
+        choices=("tier2", "tier2-diag", "tier3-ref", "tier3-check", "bench-qwen4"),
+    )
     parser.add_argument("--model", required=True, type=str)
     parser.add_argument("--prompts-json", type=str)
     parser.add_argument("--ref-logits", type=str)
@@ -2359,10 +2575,21 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--sha256", type=str, default=None)
     parser.add_argument("--verified-receipt", type=str, default=None)
+    parser.add_argument(
+        "--diag-mode",
+        choices=("cached_triton", "cached_pytorch", "eager_triton", "eager_pytorch"),
+        default="cached_triton",
+    )
+    parser.add_argument("--prompt-indices", type=str, default=None)
+    parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument("--out-logits", type=str, default=None)
+    parser.add_argument("--compare-npz", type=str, default=None)
     args = parser.parse_args(argv)
 
     if args.worker == "tier2":
         return _worker_tier2(args)
+    if args.worker == "tier2-diag":
+        return _worker_tier2_diag(args)
     if args.worker == "tier3-ref":
         return _worker_tier3_ref(args)
     if args.worker == "tier3-check":
