@@ -237,3 +237,7 @@ uv run mypy qwen4_ssd
 ```
 
 Tests that compare against `transformers` run on the tiny model and do not need the 32 GB download.
+
+## License
+
+[MIT](LICENSE) for the code. The model weights are downloaded separately and have their own license.
