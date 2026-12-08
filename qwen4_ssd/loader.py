@@ -26,7 +26,7 @@ from .config import Qwen4Config
 from .io import BlockReader, open_block_reader
 from .model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, GatedDeltaNet, QuantLinear, Qwen4Model
 from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0, quant_type_from_ggml
-from .residency import DEFAULT_VRAM_RESERVE_BYTES
+from .residency import DEFAULT_VRAM_RESERVE_BYTES, _resolve_device
 from .state import state_vram_bytes
 
 _ROUTED_EXPERT_SUFFIXES = frozenset({"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
@@ -1083,13 +1083,6 @@ def _build_layer_expert_offsets(
         )
         for e in range(config.num_experts)
     ]
-
-
-def _resolve_device(device: torch.device | str) -> torch.device:
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return dev
 
 
 _LAYER_DIRECT_MAP = {
