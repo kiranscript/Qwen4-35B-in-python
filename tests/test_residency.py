@@ -920,3 +920,37 @@ def test_meminfo_q4_0_layout_load_gguf_residency_flag_and_warm_reset(tmp_path: P
             st_warm = e_on.stats()
             assert st_warm.vram_hits > 0
             assert st_warm.nvme_misses < cold_nvme_misses
+
+
+def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import qwen4_ssd.residency as residency_mod
+    from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager, total_host_ram_bytes
+
+    fake_meminfo = tmp_path / "meminfo_cap"
+    fake_meminfo.write_text("MemTotal:        6000000 kB\nMemFree:         5000000 kB\nMemAvailable:    5000000 kB\n")
+    assert total_host_ram_bytes(fake_meminfo) == 6000000 * 1024
+
+    cfg = _make_tiny_residency_config(num_layers=2, num_experts=16, top_k=2)
+    offsets, total_bytes = _make_dummy_offsets(cfg)
+    exp_path = tmp_path / "ram_cap.bin"
+    exp_path.write_bytes(b"\x00" * (total_bytes + 4096))
+
+    with open_block_reader(exp_path, use_io_uring=False) as reader:
+        probe = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=0)
+        slot_bytes = probe.layout.slot_bytes
+        # Give MemAvailable plenty of headroom above reserve + bounce, while setting MemTotal so 25% == 3 slots.
+        mem_total_for_3_slots = 4 * (3 * slot_bytes + 123)
+        bounce_bytes = 3 * probe.staging_slots * slot_bytes
+        mem_avail_huge = DEFAULT_RAM_RESERVE_BYTES + bounce_bytes + 12 * slot_bytes
+        monkeypatch.setattr(residency_mod, "available_host_ram_bytes", lambda *a, **kw: mem_avail_huge)
+        monkeypatch.setattr(residency_mod, "total_host_ram_bytes", lambda *a, **kw: mem_total_for_3_slots)
+
+        mgr_auto = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0)
+        assert mgr_auto.ram_slots == 3
+
+        # Explicit ram_cache_mb override ignores the 25% auto-sizing cap.
+        explicit_mb = (8 * slot_bytes) / (1024.0 * 1024.0) + 0.001
+        mgr_explicit = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=explicit_mb)
+        assert mgr_explicit.ram_slots == 8
