@@ -4,8 +4,8 @@ Runs the text model of **Qwen4-35B-A3B** on a 4 GB NVIDIA GPU and 6 GB of RAM, i
 32 GB weight file stays on the SSD, unmodified, and the experts each token needs are streamed from it as it
 runs.
 
-It is not fast: about **2.4 tokens/s** when writing a reply on an RTX 3050 Laptop. That is level with a tuned
-llama.cpp on the same file and machine. Reading a 512-token prompt it is **1.7× faster** (42 against 25
+It is not fast: about **2.2 tokens/s** when writing a reply on an RTX 3050 Laptop. That is level with a tuned
+llama.cpp on the same file and machine. Reading a 512-token prompt it is **1.7× faster** (39 against 24
 tokens/s).
 
 ```text
@@ -26,7 +26,7 @@ nvme=1.04 GB/s (29563.27 MiB)
   filesystem that supports `O_DIRECT`, such as ext4. Under WSL2, not `/mnt/c`.
 - [uv](https://docs.astral.sh/uv/), which also provides Python 3.12
 - `gcc` for the `io_uring` disk reader (without it, plain `pread` is used)
-- Mains power. On battery the reference laptop ran at about half speed.
+- Mains power. In a full benchmark run on battery, the reference laptop managed about half the speed.
 
 ## Install
 
@@ -67,7 +67,7 @@ The weight file is 32.17 GB, far more than 4 GB + 6 GB:
 
 | Part | Size | Where it lives |
 |---|---|---|
-| Routed experts (40 layers × 256) | 18.66 GB | SSD, cached in GPU and RAM |
+| Routed experts (40 layers × 256) | 18.66 GB | SSD, with the busiest in the VRAM bank and RAM tier |
 | Per-layer n-gram embedding (PLE) table | 11.52 GB | SSD, 16 small rows read per token |
 | Everything else (backbone) | 1.94 GB | GPU, except the token embedding in RAM |
 | Speculative-decoding head (unused) | 0.03 GB | SSD |
@@ -83,29 +83,29 @@ GPU memory at `--max-context 8192`, measured:
 | KV cache (10 sparse-attention layers, FP32) | 330 |
 | Recurrent state (30 DeltaNet layers) | 63 |
 | Staging for one-off experts (16 slots) | 28 |
-| Expert cache: 443 slots of 1.75 MiB | 775 |
+| VRAM bank: 443 expert slots of 1.75 MiB | 775 |
 | Kept free for CUDA and temporaries | about 350 |
 
-A shorter context leaves room for more experts (530 slots at 4,608).
+A shorter context leaves room for a bigger VRAM bank (530 slots at 4,608).
 
-In host RAM, the expert cache takes at most a quarter of the smallest of: your RAM, 6 GiB, and any cgroup
+In host RAM, the RAM tier takes at most a quarter of the smallest of: your RAM, 6 GiB, and any cgroup
 limit; less if little memory is free. On the reference machine that was 634 slots (1.1 GiB), and the process
 peaked at about 2.9 GiB resident.
 
 ## How it works
 
 ```text
-Pinned GGUF on NVMe ──O_DIRECT, io_uring──▶ pinned host buffers ──▶ RAM expert cache
-                                                    │                      │
-                                                    ▼                      ▼
-                                    GPU staging (one-off experts)   GPU expert cache
+Pinned GGUF on NVMe ──O_DIRECT, io_uring──▶ pinned host buffers ──▶ RAM tier
+                                                    │                    │
+                                                    ▼                    ▼
+                                    Staging buffer (one-off experts)  VRAM bank
                                                     └──────▶ Triton kernels ◀──┘
 ```
 
-- **No repacking.** Experts are read straight from the GGUF by a 119-line C `io_uring` shim, with a `pread`
+- **No repacking.** Experts are read straight from the unmodified Pinned GGUF by a 119-line C `io_uring` shim, with a `pread`
   fallback.
-- **Two expert caches** (GPU and RAM), shared by all layers, keeping the most frequently used experts with
-  aging. An expert needed once runs from a staging area without evicting a hot one.
+- **VRAM bank and RAM tier**, shared by all layers, keep the most frequently used experts, with aging. An
+  expert needed once runs from the staging buffer without evicting a hot one.
 - **Lookahead prefetch** guesses the next layer's experts and starts reading them early
   (see [what it is worth](#cache-policy-and-prefetch)).
 - **Conveyor prefill** reads each needed expert once per prompt chunk and shares it between all tokens of the
@@ -119,13 +119,15 @@ Terms are defined in [GLOSSARY.md](GLOSSARY.md); design decisions are in [docs/a
 
 ## Is the output right?
 
-`qwen4-ssd benchmark` refuses to report speed unless these checks pass first.
+`qwen4-ssd benchmark` reports no speed unless the llama.cpp check and the self-check below pass in the same
+run. The `transformers` check runs in the test suite.
 
 **Against Hugging Face `transformers`** (in the test suite): a tiny random model with the same structure
 matches in FP32.
 
-**Against llama.cpp** (CUDA build, same GGUF): over 360 next-token evaluations, logits have a cosine
-similarity of at least 0.9962 (mean 0.9996), and the top token agrees in every case that is not a near-tie.
+**Against llama.cpp** (CUDA build, same Pinned GGUF): 120 next-token positions, each computed three ways (360
+evaluations). Logits have a cosine similarity of at least 0.9962 (mean 0.9996), and the top token agrees in
+every case that is not a near-tie.
 
 This comparison **makes our engine use the experts llama.cpp chose**. Our own router picked a different set
 in 12.2% of layer decisions, and the check requires every such difference to be a near-tie (probability gap
@@ -148,15 +150,20 @@ ran inside the same cgroup with a **3,584 MiB host-memory cap** (below the 6 GiB
 
 | | qwen4-ssd | llama.cpp, tuned | llama.cpp, default |
 |---|---|---|---|
-| Generate 128 tokens, depth 0, warm | 2.38 | 2.48 | out of GPU memory |
-| Generate 128 tokens, depth 4,096, warm | 2.53 | 2.28 | out of GPU memory |
-| Generate 128 tokens, depth 0, cold (1 run) | 2.23 | not measured | out of GPU memory |
-| Read a 512-token prompt | 42.2 | 25.0 | out of GPU memory |
+| Generate 128 tokens, depth 0, warm | 2.24 | 2.03 | out of GPU memory |
+| Generate 128 tokens, depth 4,096, warm | 2.31 | 1.85 | out of GPU memory |
+| Generate 128 tokens, depth 0, cold (1 run) | 2.18 | not measured | out of GPU memory |
+| Generate 128 tokens, depth 4,096, cold (1 run) | 2.50 | not measured | out of GPU memory |
+| Read a 512-token prompt | 39.5 | 23.5 | out of GPU memory |
 | Peak GPU memory, MiB | 3,077 (tensors) | 2,397 (whole GPU) | |
-| Peak resident RAM, MiB | 3,075 | 3,167 | |
+| Peak resident RAM, MiB | 3,103 | 3,145 | |
 
 How to read it:
 
+- **Reply speed is a tie.** An earlier full run the same day measured 2.38 against 2.48 at depth 0, with
+  llama.cpp ahead. Its prompt reading was 42.2 against 25.0.
+- "Cold" starts with empty expert caches. They fill within a few tokens, so cold and warm differ by less than
+  the run-to-run noise.
 - **Default** is `llama-bench` with no offload flags, which tries to put the whole model on the GPU.
   **Tuned** adds `-ngl 99 -ot "\.ffn_(gate|up|down)_exps\.weight=CPU" -fa 1 -ctk f16 -ctv f16 -lzm auto`.
 - The two GPU figures are measured differently. Ours counts tensors only; with PyTorch's allocator cache and
@@ -168,23 +175,25 @@ How to read it:
   with that one setting overridden. The llama.cpp tree was a source snapshot dated 2026-11-24 with no commit
   recorded.
 - [`magnitude`](https://github.com/magnitudedev/magnitude) was not installed and was not compared.
-- Chat feels slower than the table: with real prompts of about 40 tokens we measured 3–6 tokens/s reading
-  them and 1.8–2.0 tokens/s replying.
+- Chat feels slower than the table. In separate `generate --stats` runs with real prompts of about 40 tokens,
+  we measured 3–6 tokens/s reading them and 1.8–2.0 tokens/s replying.
 
 The full report is in
-[docs/benchmarks/2026-12-08-rtx3050-laptop.json](docs/benchmarks/2026-12-08-rtx3050-laptop.json).
+[docs/benchmarks/2026-12-08-rtx3050-laptop.json](docs/benchmarks/2026-12-08-rtx3050-laptop.json), and the
+[earlier run](docs/benchmarks/2026-12-08-rtx3050-laptop-earlier-run.json) is next to it.
 
 ### Cache policy and prefetch
 
 | Policy | Prefetch | Generate, depth 0 (3 runs) | Read 512 tokens | Experts missing both caches | Read from SSD per token |
 |---|---|---|---|---|---|
-| LFU (default) | on (default) | 2.38 (2.37–2.43) | 42.2 | 18.4% | 183 MB |
-| LFU | off | 2.46 (2.41–2.50) | 41.1 | 18.4% | 105 MB |
-| LRU | on | 2.20 (1.96–2.63) | 41.4 | 23.6% | 220 MB |
-| LRU | off | 2.69 (2.14–2.77) | 40.5 | 23.6% | 134 MB |
+| LFU (default) | on (default) | 2.24 (2.16–2.27) | 39.5 | 18.4% | 183 MB |
+| LFU | off | 2.48 (2.47–2.52) | 40.3 | 18.4% | 105 MB |
+| LRU | on | 2.13 (2.13–2.40) | 39.8 | 23.6% | 220 MB |
+| LRU | off | 2.09 (1.93–2.76) | 38.3 | 23.6% | 134 MB |
 
-LFU misses less often than LRU, but on this machine that did not clearly show up in speed. **Prefetch did not
-help**: it read about 70% more from the SSD and was no faster. `--no-prefetch` is a reasonable choice.
+LFU misses less often than LRU, but the speed gain is small and was not stable between the two runs.
+**Prefetch did not help**: it read about 70% more from the SSD and was no faster (about 10% slower with LFU in
+this run). `--no-prefetch` is a reasonable choice.
 
 ### Reproduce
 
