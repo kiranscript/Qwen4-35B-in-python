@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gc
 import hashlib
 import hmac
 import json
@@ -14,6 +15,7 @@ import re
 import resource
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,7 +41,13 @@ MEMORY_ENVELOPE_VRAM_BYTES = 4 * 1024**3
 MEMORY_ENVELOPE_RAM_BYTES = 6 * 1024**3
 TIER2_MIN_COSINE_SIMILARITY = 0.995
 TIER2_TIE_MARGIN = 0.05
+# Frozen near-tie router disagreement bounds before held-out verification (see ADR-0006):
+# On the initial 60 tokens (7,200 layer-tokens), 891 disagreements occurred with max prob_gap = 0.001940
+# and max logit_gap = 0.201713. Tighter than uniform 1/256 (= 0.003906); catches shifted/broken routers.
+TIER2_ROUTER_MAX_PROB_GAP = 0.0025
+TIER2_ROUTER_MAX_LOGIT_GAP = 0.25
 TIER3_MAX_ABS_DIFF = 1e-2
+TOPK_TRACE_MAGIC = 0x5134544B
 
 # Verified Qwen4-35B-A3B token IDs from the Pinned GGUF tokenizer.ggml.tokens.
 # Includes <|endoftext|> (248044, PLE n-gram reset token) and <|im_start|>/<|im_end|>.
@@ -67,6 +75,32 @@ TIER2_PROMPTS: tuple[dict[str, Any], ...] = (
     },
 )
 
+# Held-out 3 x 20 tokens tokenized from the Pinned GGUF (math, non-English, ChatML dialogue)
+# added strictly after freezing TIER2_ROUTER_MAX_PROB_GAP and TIER2_ROUTER_MAX_LOGIT_GAP.
+TIER2_HELDOUT_PROMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "heldout_math",
+        "tokens": [
+            50, 3815, 2923, 539, 2923, 25, 1423, 660, 1865, 830,
+            1332, 830, 61, 18, 471, 220, 21, 87, 61, 17,
+        ],
+    },
+    {
+        "name": "heldout_non_english",
+        "tokens": [
+            8482, 61203, 9966, 2295, 209452, 501, 197745, 909, 2455, 2346,
+            1146, 21183, 8045, 26, 220, 115197, 15303, 246922, 14876, 96715,
+        ],
+    },
+    {
+        "name": "heldout_dialogue",
+        "tokens": [
+            248045, 846, 198, 6503, 1167, 16451, 19, 1542, 383, 264,
+            220, 19, 5213, 21966, 30, 248046, 198, 248045, 74455, 198,
+        ],
+    },
+)
+
 
 class ParityGateError(RuntimeError):
     """Raised when Tier 2 or Tier 3 Parity (or Memory envelope) checks fail."""
@@ -78,6 +112,7 @@ LLAMA_LOGITS_CPP = r"""#include "ggml-backend.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -85,14 +120,68 @@ LLAMA_LOGITS_CPP = r"""#include "ggml-backend.h"
 #include <utility>
 #include <vector>
 
+struct CaptureTopK {
+    int32_t cur_global_tok = 0;
+    int32_t n_layers = 0;
+    int32_t top_k = 0;
+    std::vector<int32_t> flat;
+    std::vector<uint8_t> seen;
+};
+
+static bool trace_topk_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (std::strncmp(t->name, "ffn_moe_topk-", 13) != 0) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    auto * cap = static_cast<CaptureTopK *>(user_data);
+    const int32_t layer = std::atoi(t->name + 13);
+    if (layer < 0 || layer >= cap->n_layers || t->type != GGML_TYPE_I32 || !ggml_is_contiguous(t)) {
+        return true;
+    }
+    const int64_t n = ggml_nelements(t);
+    if (cap->top_k == 0) {
+        cap->top_k = static_cast<int32_t>(n);
+        cap->flat.resize(static_cast<size_t>(cap->seen.size()) * static_cast<size_t>(cap->top_k), -1);
+    }
+    if (n != cap->top_k) {
+        return true;
+    }
+    const size_t idx =
+        static_cast<size_t>(cap->cur_global_tok) * static_cast<size_t>(cap->n_layers) + static_cast<size_t>(layer);
+    ggml_backend_tensor_get(
+        t,
+        cap->flat.data() + idx * static_cast<size_t>(cap->top_k),
+        0,
+        static_cast<size_t>(cap->top_k) * sizeof(int32_t));
+    cap->seen[idx] = 1;
+    return true;
+}
+
 int main(int argc, char ** argv) {
-    if (argc != 4) {
-        std::cerr << "usage: llama-logits model.gguf tokens.txt logits.f32\n";
+    if (argc < 4) {
+        std::cerr << "usage: llama-logits model.gguf tokens.txt logits.f32 [--topk-out topk.bin] [--cpu]\n";
         return 1;
     }
+    const char * model_path = argv[1];
+    const char * tokens_path = argv[2];
+    const char * logits_path = argv[3];
+    const char * topk_path = nullptr;
+    bool cpu_only = false;
+    for (int i = 4; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cpu") == 0) {
+            cpu_only = true;
+        } else if (std::strcmp(argv[i], "--topk-out") == 0 && i + 1 < argc) {
+            topk_path = argv[++i];
+        } else {
+            std::cerr << "unknown argument: " << argv[i] << "\n";
+            return 1;
+        }
+    }
 
-    std::ifstream input(argv[2]);
-    std::ofstream output(argv[3], std::ios::binary);
+    std::ifstream input(tokens_path);
+    std::ofstream output(logits_path, std::ios::binary);
     if (!input || !output) {
         std::cerr << "could not open token input or logits output\n";
         return 1;
@@ -100,6 +189,7 @@ int main(int argc, char ** argv) {
 
     std::vector<std::vector<llama_token>> prompts;
     size_t capacity = 0;
+    size_t total_tokens = 0;
     for (std::string line; std::getline(input, line); ) {
         if (line.empty()) {
             continue;
@@ -114,6 +204,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         capacity = std::max(capacity, tokens.size());
+        total_tokens += tokens.size();
         prompts.push_back(std::move(tokens));
     }
     if (capacity == 0 || input.bad()) {
@@ -127,9 +218,11 @@ int main(int argc, char ** argv) {
         }
     }, nullptr);
 
-    if (const char * backend_dir = std::getenv("QWEN4_LLAMA_BACKEND_DIR")) {
-        if (*backend_dir != '\0') {
-            ggml_backend_load_all_from_path(backend_dir);
+    if (!cpu_only) {
+        if (const char * backend_dir = std::getenv("QWEN4_LLAMA_BACKEND_DIR")) {
+            if (*backend_dir != '\0') {
+                ggml_backend_load_all_from_path(backend_dir);
+            }
         }
     }
     llama_backend_init();
@@ -142,12 +235,17 @@ int main(int argc, char ** argv) {
     };
 
     auto model_params = llama_model_default_params();
-    model_params.n_gpu_layers = 99;
+    if (cpu_only) {
+        model_params.n_gpu_layers = 0;
+        model_params.use_extra_bufts = false;
+    } else {
+        model_params.n_gpu_layers = 99;
+        model_params.tensor_buft_overrides = cpu_moe_overrides;
+    }
     model_params.lazy_mode = LLAMA_LAZY_MODE_AUTO;
     model_params.load_mtp = false;
-    model_params.tensor_buft_overrides = cpu_moe_overrides;
 
-    auto * model = llama_model_load_from_file(argv[1], model_params);
+    auto * model = llama_model_load_from_file(model_path, model_params);
     if (!model) {
         // Older local llama.cpp builds (pre-qwen4 tokenizer pre-type registration) recognize
         // "qwen35" for vocab loading; llama-logits feeds token IDs directly without pre-tokenization.
@@ -157,13 +255,18 @@ int main(int argc, char ** argv) {
         std::snprintf(pre_override[0].val_str, sizeof(pre_override[0].val_str), "%s", "qwen35");
         pre_override[1].key[0] = '\0';
         model_params.kv_overrides = pre_override;
-        model = llama_model_load_from_file(argv[1], model_params);
+        model = llama_model_load_from_file(model_path, model_params);
     }
     if (!model) {
         std::cerr << "failed to load model\n";
         llama_backend_free();
         return 1;
     }
+
+    const int32_t n_layers = llama_model_n_layer(model);
+    CaptureTopK cap;
+    cap.n_layers = n_layers;
+    cap.seen.assign(total_tokens * static_cast<size_t>(n_layers), 0);
 
     auto params = llama_context_default_params();
     params.n_ctx = static_cast<uint32_t>(std::max<size_t>(capacity, 256));
@@ -173,7 +276,12 @@ int main(int argc, char ** argv) {
     params.type_k = GGML_TYPE_F16;
     params.type_v = GGML_TYPE_F16;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    params.offload_kqv = true;
+    params.offload_kqv = !cpu_only;
+    params.op_offload = !cpu_only;
+    if (topk_path != nullptr) {
+        params.cb_eval = trace_topk_cb;
+        params.cb_eval_user_data = &cap;
+    }
 
     auto * ctx = llama_init_from_model(model, params);
     if (!ctx) {
@@ -187,6 +295,7 @@ int main(int argc, char ** argv) {
     auto * batch = llama_batch_ext_init(ctx);
     bool ok = batch != nullptr;
 
+    int32_t gtok = 0;
     for (const auto & tokens : prompts) {
         if (!ok) {
             break;
@@ -198,6 +307,7 @@ int main(int argc, char ** argv) {
                 ok = false;
                 break;
             }
+            cap.cur_global_tok = gtok;
             const llama_pos pos = static_cast<llama_pos>(i);
             llama_batch_ext_clear(batch);
             const int index = llama_batch_ext_add_token(batch, 0, tokens[i]);
@@ -216,6 +326,31 @@ int main(int argc, char ** argv) {
             const auto bytes_to_write = static_cast<std::streamsize>(vocab) * sizeof(float);
             ok = logits != nullptr && static_cast<bool>(
                 output.write(reinterpret_cast<const char *>(logits), bytes_to_write));
+            ++gtok;
+        }
+    }
+
+    if (ok && topk_path != nullptr) {
+        for (size_t k = 0; k < cap.seen.size(); ++k) {
+            if (cap.seen[k] == 0) {
+                std::fprintf(stderr, "missing ffn_moe_topk capture at index %zu\n", k);
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            std::ofstream tf(topk_path, std::ios::binary);
+            const int32_t hdr[4] = {
+                0x5134544B,
+                static_cast<int32_t>(total_tokens),
+                n_layers,
+                cap.top_k,
+            };
+            ok = static_cast<bool>(tf.write(reinterpret_cast<const char *>(hdr), sizeof(hdr))) &&
+                 static_cast<bool>(tf.write(
+                     reinterpret_cast<const char *>(cap.flat.data()),
+                     static_cast<std::streamsize>(cap.flat.size()) * sizeof(int32_t))) &&
+                 static_cast<bool>(tf.flush());
         }
     }
 
@@ -381,14 +516,36 @@ def compile_llama_logits(paths: LlamaCppPaths, *, cache_dir: Path | None = None)
     return bin_path
 
 
-def _to_float64_2d(logits: Any) -> np.ndarray:
-    arr = np.asarray(
-        logits.detach().float().cpu().numpy() if hasattr(logits, "detach") else logits,
-        dtype=np.float64,
-    )
+def _as_2d_logits(logits: Any) -> np.ndarray:
+    arr = np.asarray(logits.detach().float().cpu().numpy() if hasattr(logits, "detach") else logits)
     if arr.ndim == 1:
         arr = arr[None, :]
     return arr
+
+
+def _non_finite_parity_metrics(n_tokens: int, vocab_size: int, tie_margin: float) -> dict[str, Any]:
+    return {
+        "all_finite": False,
+        "n_tokens": n_tokens,
+        "vocab_size": vocab_size,
+        "top1_agreement": None,
+        "top5_agreement": None,
+        "tie_margin_threshold": float(tie_margin),
+        "non_tie_tokens": 0,
+        "non_tie_top1_agreement": None,
+        "tie_tokens": 0,
+        "tie_top5_agreement": None,
+        "effective_top1_with_tie_top5_agreement": None,
+        "max_abs_error": None,
+        "mean_abs_error": None,
+        "p99_abs_error": None,
+        "max_kl_div": None,
+        "mean_kl_div": None,
+        "min_cosine_similarity": None,
+        "mean_cosine_similarity": None,
+        "worst_token_index": None,
+        "worst_token_detail": None,
+    }
 
 
 def compute_logit_parity_metrics(
@@ -397,59 +554,83 @@ def compute_logit_parity_metrics(
     *,
     tie_margin: float = TIER2_TIE_MARGIN,
 ) -> dict[str, Any]:
-    """Compute finite, top-1/top-5 with near-tie margin, abs error, KL, and cosine metrics."""
-    actual = _to_float64_2d(actual_logits)
-    ref = _to_float64_2d(reference_logits)
-    if actual.shape != ref.shape or actual.ndim != 2 or actual.shape[0] == 0:
-        raise ValueError(f"Shape mismatch or empty logits: actual={actual.shape}, ref={ref.shape}")
+    """Compute finite, top-1/top-5 with near-tie margin, abs error, KL, and cosine metrics in bounded RAM."""
+    actual_2d = _as_2d_logits(actual_logits)
+    ref_2d = _as_2d_logits(reference_logits)
+    if actual_2d.shape != ref_2d.shape or actual_2d.ndim != 2 or actual_2d.shape[0] == 0:
+        raise ValueError(f"Shape mismatch or empty logits: actual={actual_2d.shape}, ref={ref_2d.shape}")
 
-    n_tokens, vocab_size = actual.shape
-    all_finite = bool(np.isfinite(actual).all() and np.isfinite(ref).all())
-    if not all_finite:
-        return {
-            "all_finite": False,
-            "n_tokens": n_tokens,
-            "vocab_size": vocab_size,
-            "top1_agreement": None,
-            "top5_agreement": None,
-            "tie_margin_threshold": float(tie_margin),
-            "non_tie_tokens": 0,
-            "non_tie_top1_agreement": None,
-            "tie_tokens": 0,
-            "tie_top5_agreement": None,
-            "effective_top1_with_tie_top5_agreement": None,
-            "max_abs_error": None,
-            "mean_abs_error": None,
-            "p99_abs_error": None,
-            "max_kl_div": None,
-            "mean_kl_div": None,
-            "min_cosine_similarity": None,
-            "mean_cosine_similarity": None,
-            "worst_token_index": None,
-            "worst_token_detail": None,
-        }
-
-    abs_diff = np.abs(actual - ref)
-    per_tok_max_err = abs_diff.max(axis=1)
-    worst_idx = int(np.argmax(per_tok_max_err))
-
-    actual_top1 = np.argmax(actual, axis=1)
-    ref_top1 = np.argmax(ref, axis=1)
-    top1_matches = actual_top1 == ref_top1
-    top1_agreement = float(np.mean(top1_matches))
-
+    n_tokens, vocab_size = actual_2d.shape
+    total_elems = n_tokens * vocab_size
+    chunk_rows = 16
     k_top5 = min(5, vocab_size)
-    actual_top5 = np.argpartition(actual, -k_top5, axis=1)[:, -k_top5:]
-    top5_hits = np.array([ref_top1[i] in actual_top5[i] for i in range(n_tokens)], dtype=bool)
+
+    top1_matches = np.empty((n_tokens,), dtype=bool)
+    top5_hits = np.empty((n_tokens,), dtype=bool)
+    margins = np.empty((n_tokens,), dtype=np.float64)
+    kl_per_tok = np.empty((n_tokens,), dtype=np.float64)
+    cos_per_tok = np.empty((n_tokens,), dtype=np.float64)
+    per_tok_max_err = np.empty((n_tokens,), dtype=np.float64)
+    worst_vocab_per_tok = np.empty((n_tokens,), dtype=np.int64)
+    worst_ref_vals = np.empty((n_tokens,), dtype=np.float64)
+    worst_act_vals = np.empty((n_tokens,), dtype=np.float64)
+    actual_top1 = np.empty((n_tokens,), dtype=np.int64)
+    ref_top1 = np.empty((n_tokens,), dtype=np.int64)
+    sum_abs_err = 0.0
+
+    # Keep p99_abs_error allocation in float32 for large matrices to avoid 2.5+ GiB RSS spikes.
+    diff_dtype = np.float64 if total_elems <= 4_000_000 else np.float32
+    abs_diff_buf = np.empty((n_tokens, vocab_size), dtype=diff_dtype)
+
+    for start in range(0, n_tokens, chunk_rows):
+        end = min(start + chunk_rows, n_tokens)
+        a = np.asarray(actual_2d[start:end], dtype=np.float64)
+        r = np.asarray(ref_2d[start:end], dtype=np.float64)
+        if not (np.isfinite(a).all() and np.isfinite(r).all()):
+            return _non_finite_parity_metrics(n_tokens, vocab_size, tie_margin)
+
+        diff = np.abs(a - r)
+        abs_diff_buf[start:end] = diff if diff_dtype is np.float64 else diff.astype(np.float32)
+        sum_abs_err += float(diff.sum())
+        max_col = np.argmax(diff, axis=1)
+        row_ar = np.arange(end - start)
+        per_tok_max_err[start:end] = diff[row_ar, max_col]
+        worst_vocab_per_tok[start:end] = max_col
+        worst_ref_vals[start:end] = r[row_ar, max_col]
+        worst_act_vals[start:end] = a[row_ar, max_col]
+        del diff
+
+        c_act_t1 = np.argmax(a, axis=1)
+        c_ref_t1 = np.argmax(r, axis=1)
+        actual_top1[start:end] = c_act_t1
+        ref_top1[start:end] = c_ref_t1
+        top1_matches[start:end] = c_act_t1 == c_ref_t1
+
+        c_act_top5 = np.argpartition(a, -k_top5, axis=1)[:, -k_top5:]
+        top5_hits[start:end] = [c_ref_t1[i] in c_act_top5[i] for i in range(end - start)]
+
+        if vocab_size >= 2:
+            ref_top2_val = np.partition(r, -2, axis=1)[:, -2]
+            ref_top1_val = r[row_ar, c_ref_t1]
+            margins[start:end] = ref_top1_val - ref_top2_val
+        else:
+            margins[start:end] = float("inf")
+
+        ref_max = np.max(r, axis=1, keepdims=True)
+        act_max = np.max(a, axis=1, keepdims=True)
+        ref_lse = ref_max + np.log(np.sum(np.exp(r - ref_max), axis=1, keepdims=True))
+        act_lse = act_max + np.log(np.sum(np.exp(a - act_max), axis=1, keepdims=True))
+        log_p_ref = r - ref_lse
+        log_p_act = a - act_lse
+        kl_per_tok[start:end] = np.maximum(0.0, np.sum(np.exp(log_p_ref) * (log_p_ref - log_p_act), axis=1))
+
+        ref_norm = np.linalg.norm(r, axis=1)
+        act_norm = np.linalg.norm(a, axis=1)
+        denom = np.maximum(ref_norm * act_norm, 1e-12)
+        cos_per_tok[start:end] = np.sum(r * a, axis=1) / denom
+
+    top1_agreement = float(np.mean(top1_matches))
     top5_agreement = float(np.mean(top5_hits))
-
-    if vocab_size >= 2:
-        ref_top2_val = np.partition(ref, -2, axis=1)[:, -2]
-        ref_top1_val = ref[np.arange(n_tokens), ref_top1]
-        margins = ref_top1_val - ref_top2_val
-    else:
-        margins = np.full((n_tokens,), float("inf"), dtype=np.float64)
-
     non_tie_mask = margins >= tie_margin
     tie_mask = ~non_tie_mask
     non_tie_tokens = int(np.sum(non_tie_mask))
@@ -459,21 +640,10 @@ def compute_logit_parity_metrics(
     effective_ok = top1_matches | (tie_mask & top5_hits)
     effective_agreement = float(np.mean(effective_ok))
 
-    ref_max = np.max(ref, axis=1, keepdims=True)
-    act_max = np.max(actual, axis=1, keepdims=True)
-    ref_lse = ref_max + np.log(np.sum(np.exp(ref - ref_max), axis=1, keepdims=True))
-    act_lse = act_max + np.log(np.sum(np.exp(actual - act_max), axis=1, keepdims=True))
-    log_p_ref = ref - ref_lse
-    log_p_act = actual - act_lse
-    p_ref = np.exp(log_p_ref)
-    kl_per_tok = np.maximum(0.0, np.sum(p_ref * (log_p_ref - log_p_act), axis=1))
+    worst_idx = int(np.argmax(per_tok_max_err))
+    p99_val = float(np.percentile(abs_diff_buf, 99.0))
+    del abs_diff_buf
 
-    ref_norm = np.linalg.norm(ref, axis=1)
-    act_norm = np.linalg.norm(actual, axis=1)
-    denom = np.maximum(ref_norm * act_norm, 1e-12)
-    cos_per_tok = np.sum(ref * actual, axis=1) / denom
-
-    worst_vocab_idx = int(np.argmax(abs_diff[worst_idx]))
     return {
         "all_finite": True,
         "n_tokens": n_tokens,
@@ -487,8 +657,8 @@ def compute_logit_parity_metrics(
         "tie_top5_agreement": tie_top5_agreement,
         "effective_top1_with_tie_top5_agreement": effective_agreement,
         "max_abs_error": float(per_tok_max_err[worst_idx]),
-        "mean_abs_error": float(abs_diff.mean()),
-        "p99_abs_error": float(np.percentile(abs_diff, 99.0)),
+        "mean_abs_error": float(sum_abs_err / total_elems),
+        "p99_abs_error": p99_val,
         "max_kl_div": float(np.max(kl_per_tok)),
         "mean_kl_div": float(np.mean(kl_per_tok)),
         "min_cosine_similarity": float(np.min(cos_per_tok)),
@@ -502,10 +672,87 @@ def compute_logit_parity_metrics(
             "ref_margin": float(margins[worst_idx]),
             "ref_top1_id": int(ref_top1[worst_idx]),
             "actual_top1_id": int(actual_top1[worst_idx]),
-            "worst_logit_id": worst_vocab_idx,
-            "ref_worst_logit": float(ref[worst_idx, worst_vocab_idx]),
-            "actual_worst_logit": float(actual[worst_idx, worst_vocab_idx]),
+            "worst_logit_id": int(worst_vocab_per_tok[worst_idx]),
+            "ref_worst_logit": float(worst_ref_vals[worst_idx]),
+            "actual_worst_logit": float(worst_act_vals[worst_idx]),
         },
+    }
+
+
+def evaluate_tier2_router_check(
+    disagreements: Sequence[Mapping[str, Any]],
+    *,
+    total_layer_tokens: int,
+    max_prob_gap: float = TIER2_ROUTER_MAX_PROB_GAP,
+    max_logit_gap: float = TIER2_ROUTER_MAX_LOGIT_GAP,
+) -> dict[str, Any]:
+    """Verify every router top-8 disagreement during same-expert replay occurs between near-tied experts."""
+    failures: list[str] = []
+    if total_layer_tokens <= 0:
+        failures.append("No layer-token router evaluations recorded during Tier 2 replay.")
+        return {
+            "passed": False,
+            "failures": failures,
+            "max_prob_gap_threshold": float(max_prob_gap),
+            "max_logit_gap_threshold": float(max_logit_gap),
+            "total_layer_tokens": total_layer_tokens,
+            "disagreement_count": len(disagreements),
+            "disagreement_rate": 0.0,
+            "max_prob_gap_observed": None,
+            "p95_prob_gap": None,
+            "median_prob_gap": None,
+            "max_logit_gap_observed": None,
+            "p95_logit_gap": None,
+            "median_logit_gap": None,
+            "max_llama_rank": None,
+            "worst_disagreements": [],
+        }
+
+    prob_gaps = [float(d["prob_gap"]) for d in disagreements]
+    logit_gaps = [float(d["logit_gap"]) for d in disagreements]
+    ranks = [int(d["max_llama_rank"]) for d in disagreements]
+    max_obs = max(prob_gaps) if prob_gaps else 0.0
+    p95_obs = float(np.percentile(prob_gaps, 95.0)) if prob_gaps else 0.0
+    med_obs = float(np.median(prob_gaps)) if prob_gaps else 0.0
+    max_logit = max(logit_gaps) if logit_gaps else 0.0
+    p95_logit = float(np.percentile(logit_gaps, 95.0)) if logit_gaps else 0.0
+    med_logit = float(np.median(logit_gaps)) if logit_gaps else 0.0
+    max_rank = max(ranks) if ranks else None
+
+    if any(not (math.isfinite(g) and math.isfinite(lg)) for g, lg in zip(prob_gaps, logit_gaps, strict=True)):
+        failures.append("Non-finite router gap observed during Tier 2 replay.")
+    else:
+        if max_obs > max_prob_gap:
+            failures.append(
+                f"router disagreement max_prob_gap {max_obs:.6f} > {max_prob_gap:.6f} (exceeds near-tie prob bound)"
+            )
+        if max_logit > max_logit_gap:
+            failures.append(
+                f"router disagreement max_logit_gap {max_logit:.6f} > {max_logit_gap:.6f} "
+                "(exceeds near-tie logit bound)"
+            )
+
+    worst = sorted(
+        disagreements,
+        key=lambda d: (float(d["prob_gap"]), float(d["logit_gap"])),
+        reverse=True,
+    )[:5]
+    return {
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "max_prob_gap_threshold": float(max_prob_gap),
+        "max_logit_gap_threshold": float(max_logit_gap),
+        "total_layer_tokens": int(total_layer_tokens),
+        "disagreement_count": len(disagreements),
+        "disagreement_rate": float(len(disagreements) / total_layer_tokens),
+        "max_prob_gap_observed": max_obs,
+        "p95_prob_gap": p95_obs,
+        "median_prob_gap": med_obs,
+        "max_logit_gap_observed": max_logit,
+        "p95_logit_gap": p95_logit,
+        "median_logit_gap": med_logit,
+        "max_llama_rank": max_rank,
+        "worst_disagreements": [dict(w) for w in worst],
     }
 
 
@@ -1231,6 +1478,32 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
             f"peak_rss={_fmt_opt(t3env.get('peak_rss_mib'), '.1f')} MiB"
         ),
     ]
+    t2_rc = t2.get("router_check")
+    if isinstance(t2_rc, Mapping):
+        lines.append(
+            f"  Tier 2 router check:      passed={t2_rc.get('passed')} | "
+            f"disagreements={t2_rc.get('disagreement_count')}/{t2_rc.get('total_layer_tokens')} "
+            f"({_fmt_opt(float(t2_rc.get('disagreement_rate', 0.0)) * 100.0, '.2f')}%) | "
+            f"max_prob_gap={_fmt_opt(t2_rc.get('max_prob_gap_observed'), '.6f')}/"
+            f"{_fmt_opt(t2_rc.get('max_prob_gap_threshold'), '.4f')} | "
+            f"max_logit_gap={_fmt_opt(t2_rc.get('max_logit_gap_observed'), '.4f')}/"
+            f"{_fmt_opt(t2_rc.get('max_logit_gap_threshold'), '.2f')}"
+        )
+    t2_free = t2.get("free_running", {}).get("metrics") if isinstance(t2.get("free_running"), Mapping) else None
+    if isinstance(t2_free, Mapping):
+        lines.append(
+            f"  Tier 2 free-run (info):   min_cos={_fmt_opt(t2_free.get('min_cosine_similarity'), '.6f')} | "
+            f"non_tie_top1={_fmt_opt(t2_free.get('non_tie_top1_agreement'))} | "
+            f"max_abs={_fmt_opt(t2_free.get('max_abs_error'))}"
+        )
+    t2_cpu = t2.get("llama_cpu_vs_cuda")
+    if isinstance(t2_cpu, Mapping) and t2_cpu.get("status") == "ok" and isinstance(t2_cpu.get("metrics"), Mapping):
+        cm = t2_cpu["metrics"]
+        lines.append(
+            f"  llama CPU vs CUDA (info): min_cos={_fmt_opt(cm.get('min_cosine_similarity'), '.6f')} | "
+            f"non_tie_top1={_fmt_opt(cm.get('non_tie_top1_agreement'))} | "
+            f"max_abs={_fmt_opt(cm.get('max_abs_error'))}"
+        )
 
     cells = report.get("qwen4_ssd", {}).get("cells", {})
     if cells:
@@ -1500,6 +1773,156 @@ def _append_common_worker_args(
         w_args.extend(["--verified-receipt", str(verified_receipt[0])])
 
 
+def _load_llama_topk(path: str | Path) -> np.ndarray:
+    raw = Path(path).read_bytes()
+    if len(raw) < 16:
+        raise ValueError(f"Truncated Q4TK top-k file {path}: {len(raw)} bytes.")
+    magic, n_tokens, n_layers, top_k = struct.unpack("<iiii", raw[:16])
+    if magic != TOPK_TRACE_MAGIC:
+        raise ValueError(f"Invalid Q4TK magic {hex(magic)} in {path}, expected {hex(TOPK_TRACE_MAGIC)}.")
+    expected = 16 + n_tokens * n_layers * top_k * 4
+    if len(raw) != expected:
+        raise ValueError(f"Q4TK size mismatch in {path}: expected {expected} bytes, got {len(raw)}.")
+    return np.frombuffer(raw[16:], dtype="<i4").reshape(n_tokens, n_layers, top_k)
+
+
+def _run_tier2_eval_pass(
+    engine: Any,
+    prompts: Sequence[Mapping[str, Any]],
+    *,
+    vocab_size: int,
+    prefill_chunk: int,
+    save_dir: Path,
+    prefix: str,
+    llama_topk: np.ndarray | None = None,
+    break_router: bool = False,
+) -> tuple[dict[str, str], list[dict[str, Any]], int]:
+    import torch
+    import torch.nn.functional as F
+
+    from .model import MoEBlock, _linear_dtype
+
+    model = engine.model
+    disagreements: list[dict[str, Any]] = []
+    counts = [0]
+    mode_box = [""]
+    p_box = [0]
+    offset_box = [0]
+    orig_forwards: list[tuple[MoEBlock, Any]] = []
+
+    if llama_topk is not None:
+        for l_idx, layer in enumerate(model.layers):
+            mlp = cast(MoEBlock, layer.mlp)
+            orig_fwd = mlp.forward
+            orig_route = mlp.route
+            orig_forwards.append((mlp, orig_fwd))
+
+            def _wrapped_fwd(
+                hidden_states: torch.Tensor,
+                *,
+                residency: Any = None,
+                layer_idx: int | None = None,
+                _orig_fwd: Any = orig_fwd,
+                _orig_route: Any = orig_route,
+                _mlp: MoEBlock = mlp,
+                _l: int = l_idx,
+            ) -> torch.Tensor:
+                seq_len = int(hidden_states.shape[0])
+                start_tok = offset_box[0] + int(engine.state.seq_len)
+                forced_np = llama_topk[start_tok : start_tok + seq_len, _l, :]
+                forced_idx = torch.from_numpy(forced_np.copy()).to(device=hidden_states.device, dtype=torch.long)
+
+                rlogits = _mlp.gate(hidden_states.to(_linear_dtype(_mlp.gate, hidden_states.dtype)))
+                if break_router and _l == 0:
+                    rlogits = torch.roll(rlogits, shifts=1, dims=-1)
+                rprobs = F.softmax(rlogits, dim=-1, dtype=torch.float32)
+                _, our_ti = torch.topk(rprobs, _mlp.top_k, dim=-1)
+
+                probs_cpu = rprobs.detach().cpu().numpy()
+                logits_cpu = rlogits.detach().float().cpu().numpy()
+                our_cpu = our_ti.detach().cpu().numpy()
+                base_pos = int(engine.state.seq_len)
+                for row in range(seq_len):
+                    s_our = set(int(x) for x in our_cpu[row].tolist())
+                    s_llama = set(int(x) for x in forced_np[row].tolist())
+                    if s_our != s_llama:
+                        only_our = sorted(s_our - s_llama)
+                        only_llama = sorted(s_llama - s_our)
+                        p_our_max = max(float(probs_cpu[row, e]) for e in only_our)
+                        p_llama_min = min(float(probs_cpu[row, e]) for e in only_llama)
+                        z_our_max = max(float(logits_cpu[row, e]) for e in only_our)
+                        z_llama_min = min(float(logits_cpu[row, e]) for e in only_llama)
+                        ranks = np.argsort(-probs_cpu[row])
+                        rank_map = {int(e): r for r, e in enumerate(ranks.tolist())}
+                        disagreements.append(
+                            {
+                                "mode": mode_box[0],
+                                "prompt_index": p_box[0],
+                                "pos": base_pos + row,
+                                "layer": _l,
+                                "n_diff": len(only_our),
+                                "prob_gap": p_our_max - p_llama_min,
+                                "logit_gap": z_our_max - z_llama_min,
+                                "max_llama_rank": max(rank_map[e] for e in only_llama),
+                            }
+                        )
+                counts[0] += seq_len
+
+                forced_weights = torch.gather(rprobs, -1, forced_idx)
+                if _mlp.norm_topk_prob:
+                    forced_weights = forced_weights / forced_weights.sum(dim=-1, keepdim=True)
+                forced_weights_dt = forced_weights.to(rlogits.dtype)
+
+                def _forced_route(_x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return forced_weights_dt, forced_idx
+
+                cast(Any, _mlp).route = _forced_route
+                try:
+                    return cast(torch.Tensor, _orig_fwd(hidden_states, residency=residency, layer_idx=layer_idx))
+                finally:
+                    cast(Any, _mlp).route = _orig_route
+
+            mlp.forward = _wrapped_fwd  # type: ignore[method-assign]
+
+    npy_paths: dict[str, str] = {}
+    try:
+        for mode_name in ("decode", "prefill_plus_decode", "full_prefill"):
+            mode_box[0] = mode_name
+            mode_chunks: list[np.ndarray] = []
+            tok_offset = 0
+            for p_idx, p in enumerate(prompts):
+                toks = [int(t) for t in p["tokens"]]
+                p_box[0] = p_idx
+                offset_box[0] = tok_offset
+                engine.reset()
+                if mode_name == "decode":
+                    arr = np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks], axis=0)
+                elif mode_name == "prefill_plus_decode":
+                    split = max(1, len(toks) // 2)
+                    pre_part = engine.prefill(toks[:split], chunk_size=prefill_chunk).float().cpu().numpy()
+                    dec_part = (
+                        np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks[split:]], axis=0)
+                        if split < len(toks)
+                        else np.empty((0, vocab_size), dtype=np.float32)
+                    )
+                    arr = np.concatenate([pre_part, dec_part], axis=0)
+                else:
+                    arr = engine.prefill(toks, chunk_size=prefill_chunk).float().cpu().numpy()
+                mode_chunks.append(arr.astype("<f4", copy=False))
+                tok_offset += len(toks)
+            mode_arr = np.concatenate(mode_chunks, axis=0).astype("<f4", copy=False)
+            out_path = save_dir / f"{prefix}_{mode_name}.npy"
+            cast(Any, np.save)(out_path, mode_arr)
+            npy_paths[mode_name] = str(out_path)
+            del mode_arr, mode_chunks
+            _log_stage(f"tier2 saved {prefix}_{mode_name}.npy")
+    finally:
+        for mlp, orig_fwd in orig_forwards:
+            mlp.forward = orig_fwd  # type: ignore[method-assign]
+
+    return npy_paths, disagreements, counts[0]
+
+
 def _worker_tier2(args: argparse.Namespace) -> int:
     import torch
 
@@ -1507,22 +1930,24 @@ def _worker_tier2(args: argparse.Namespace) -> int:
     from .loader import load_gguf
 
     prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
-    ref_raw = Path(args.ref_logits).read_bytes()
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
     verified_token = _load_verified_stat_token(args)
-
+    ref_topk_path = getattr(args, "ref_topk", None)
+    llama_topk = _load_llama_topk(ref_topk_path) if ref_topk_path else None
     total_tokens = sum(len(p["tokens"]) for p in prompts)
-    decode_rows: list[np.ndarray] = []
-    pre_dec_rows: list[np.ndarray] = []
-    full_pre_rows: list[np.ndarray] = []
-    per_prompt: list[dict[str, Any]] = []
+
+    out_json = Path(args.out_json)
+    save_dir = Path(args.save_dir) if getattr(args, "save_dir", None) else out_json.with_name(f"{out_json.stem}_logits")
+    save_dir.mkdir(parents=True, exist_ok=True)
+    raw_out = Path(args.raw_out_json) if getattr(args, "raw_out_json", None) else (save_dir / "tier2_raw.json")
 
     with (
         load_gguf(
             args.model,
             device=device,
-            dtype=torch.bfloat16,
+            dtype=torch.float32,
+            kv_dtype=torch.float32,
             max_seq_len=args.max_context,
             use_triton=True,
             residency=True,
@@ -1533,6 +1958,7 @@ def _worker_tier2(args: argparse.Namespace) -> int:
         Engine(
             model,
             max_seq_len=args.max_context,
+            kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
             cache_policy="lfu",
@@ -1540,55 +1966,122 @@ def _worker_tier2(args: argparse.Namespace) -> int:
         ) as engine,
     ):
         vocab_size = model.config.vocab_size
+        ref_size = Path(args.ref_logits).stat().st_size
         expected_bytes = total_tokens * vocab_size * 4
-        if len(ref_raw) != expected_bytes:
+        if ref_size != expected_bytes:
             raise RuntimeError(
-                f"llama-logits output byte size mismatch: expected {expected_bytes}, got {len(ref_raw)}."
+                f"llama-logits output byte size mismatch: expected {expected_bytes}, got {ref_size}."
             )
-        ref_all = np.frombuffer(ref_raw, dtype="<f4").reshape(total_tokens, vocab_size)
-
-        offset = 0
-        for p in prompts:
-            toks = [int(t) for t in p["tokens"]]
-            p_ref = ref_all[offset : offset + len(toks)]
-            offset += len(toks)
-
-            engine.reset()
-            p_dec = np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks], axis=0)
-            decode_rows.append(p_dec)
-
-            split = max(1, len(toks) // 2)
-            engine.reset()
-            pre_part = engine.prefill(toks[:split], chunk_size=prefill_chunk).float().cpu().numpy()
-            dec_part = (
-                np.stack([engine.decode_step(t).float().cpu().numpy() for t in toks[split:]], axis=0)
-                if split < len(toks)
-                else np.empty((0, vocab_size), dtype=np.float32)
+        if llama_topk is not None:
+            if llama_topk.shape[0] != total_tokens or llama_topk.shape[1] != model.config.num_hidden_layers:
+                raise RuntimeError(
+                    f"Q4TK shape {llama_topk.shape} incompatible with total_tokens={total_tokens}, "
+                    f"layers={model.config.num_hidden_layers}."
+                )
+            free_npy, _, _ = _run_tier2_eval_pass(
+                engine,
+                prompts,
+                vocab_size=vocab_size,
+                prefill_chunk=prefill_chunk,
+                save_dir=save_dir,
+                prefix="free",
+                llama_topk=None,
             )
-            p_pre_dec = np.concatenate([pre_part, dec_part], axis=0)
-            pre_dec_rows.append(p_pre_dec)
-
-            engine.reset()
-            p_full_pre = engine.prefill(toks, chunk_size=prefill_chunk).float().cpu().numpy()
-            full_pre_rows.append(p_full_pre)
-
-            per_prompt.append(
-                {
-                    "name": p["name"],
-                    "decode": compute_logit_parity_metrics(p_dec, p_ref),
-                    "prefill_plus_decode": compute_logit_parity_metrics(p_pre_dec, p_ref),
-                    "full_prefill": compute_logit_parity_metrics(p_full_pre, p_ref),
-                }
+            replay_npy, disagreements, total_layer_tokens = _run_tier2_eval_pass(
+                engine,
+                prompts,
+                vocab_size=vocab_size,
+                prefill_chunk=prefill_chunk,
+                save_dir=save_dir,
+                prefix="replay",
+                llama_topk=llama_topk,
+                break_router=bool(getattr(args, "break_router", False)),
+            )
+        else:
+            free_npy = {}
+            replay_npy, disagreements, total_layer_tokens = _run_tier2_eval_pass(
+                engine,
+                prompts,
+                vocab_size=vocab_size,
+                prefill_chunk=prefill_chunk,
+                save_dir=save_dir,
+                prefix="replay",
+                llama_topk=None,
             )
 
         mem = _collect_memory_usage(engine.device)
 
-    all_actual = np.concatenate([*decode_rows, *pre_dec_rows, *full_pre_rows], axis=0)
+    raw_payload = {
+        "prompts": prompts,
+        "vocab_size": vocab_size,
+        "total_tokens": total_tokens,
+        "ref_logits": str(args.ref_logits),
+        "cpu_logits": str(args.cpu_logits) if getattr(args, "cpu_logits", None) else None,
+        "has_replay": llama_topk is not None,
+        "replay_npy": replay_npy,
+        "free_npy": free_npy,
+        "router_disagreements": disagreements,
+        "total_layer_tokens": total_layer_tokens,
+        "memory_envelope": check_memory_envelope(
+            peak_vram_bytes=mem["peak_vram_bytes"],
+            peak_rss_bytes=mem["peak_rss_bytes"],
+        ),
+    }
+    raw_out.write_text(json.dumps(raw_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if bool(getattr(args, "raw_only", False)):
+        return 0
+
+    del model, engine
+    gc.collect()
+    score_res = _run_python_worker(
+        ["--worker", "tier2-score", "--raw-json", str(raw_out), "--out-json", str(out_json)]
+    )
+    if out_json.is_file():
+        return score_res.returncode
+    raise RuntimeError(
+        f"Tier 2 scoring subprocess failed (rc={score_res.returncode}): "
+        f"{(score_res.stderr or score_res.stdout).strip()[-1000:]}"
+    )
+
+
+def _worker_tier2_score(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.raw_json).read_text(encoding="utf-8"))
+    prompts: list[dict[str, Any]] = raw["prompts"]
+    vocab_size = int(raw["vocab_size"])
+    total_tokens = int(raw["total_tokens"])
+    ref_raw = Path(raw["ref_logits"]).read_bytes()
+    ref_all = np.frombuffer(ref_raw, dtype="<f4").reshape(total_tokens, vocab_size)
+
+    replay_npy: dict[str, str] = raw["replay_npy"]
+    decode_arr = np.load(replay_npy["decode"])
+    pre_dec_arr = np.load(replay_npy["prefill_plus_decode"])
+    full_pre_arr = np.load(replay_npy["full_prefill"])
+
+    per_prompt: list[dict[str, Any]] = []
+    offset = 0
+    for p in prompts:
+        n_tok = len(p["tokens"])
+        p_ref = ref_all[offset : offset + n_tok]
+        per_prompt.append(
+            {
+                "name": p["name"],
+                "decode": compute_logit_parity_metrics(decode_arr[offset : offset + n_tok], p_ref),
+                "prefill_plus_decode": compute_logit_parity_metrics(pre_dec_arr[offset : offset + n_tok], p_ref),
+                "full_prefill": compute_logit_parity_metrics(full_pre_arr[offset : offset + n_tok], p_ref),
+            }
+        )
+        offset += n_tok
+
+    decode_gate = evaluate_tier2_gate(compute_logit_parity_metrics(decode_arr, ref_all))
+    pre_dec_gate = evaluate_tier2_gate(compute_logit_parity_metrics(pre_dec_arr, ref_all))
+    full_pre_gate = evaluate_tier2_gate(compute_logit_parity_metrics(full_pre_arr, ref_all))
+    all_actual = np.concatenate([decode_arr, pre_dec_arr, full_pre_arr], axis=0)
+    del decode_arr, pre_dec_arr, full_pre_arr
+    gc.collect()
     all_ref = np.concatenate([ref_all, ref_all, ref_all], axis=0)
     overall_gate = evaluate_tier2_gate(compute_logit_parity_metrics(all_actual, all_ref))
-    decode_gate = evaluate_tier2_gate(compute_logit_parity_metrics(np.concatenate(decode_rows, axis=0), ref_all))
-    pre_dec_gate = evaluate_tier2_gate(compute_logit_parity_metrics(np.concatenate(pre_dec_rows, axis=0), ref_all))
-    full_pre_gate = evaluate_tier2_gate(compute_logit_parity_metrics(np.concatenate(full_pre_rows, axis=0), ref_all))
+    del all_actual, all_ref
+    gc.collect()
 
     for label, subgate in (
         ("decode", decode_gate),
@@ -1600,10 +2093,50 @@ def _worker_tier2(args: argparse.Namespace) -> int:
             for msg in subgate["failures"]:
                 overall_gate["failures"].append(f"[{label}] {msg}")
 
-    envelope = check_memory_envelope(
-        peak_vram_bytes=mem["peak_vram_bytes"],
-        peak_rss_bytes=mem["peak_rss_bytes"],
-    )
+    if raw.get("has_replay", False):
+        overall_gate["replay_mode"] = "same_expert_ids"
+        router_check = evaluate_tier2_router_check(
+            raw["router_disagreements"],
+            total_layer_tokens=int(raw["total_layer_tokens"]),
+        )
+        overall_gate["router_check"] = router_check
+        if not router_check["passed"]:
+            overall_gate["passed"] = False
+            for msg in router_check["failures"]:
+                overall_gate["failures"].append(f"[router] {msg}")
+
+    free_npy: dict[str, str] = raw.get("free_npy") or {}
+    if free_npy:
+        f_dec = np.load(free_npy["decode"])
+        f_ppd = np.load(free_npy["prefill_plus_decode"])
+        f_full = np.load(free_npy["full_prefill"])
+        f_dec_m = compute_logit_parity_metrics(f_dec, ref_all)
+        f_ppd_m = compute_logit_parity_metrics(f_ppd, ref_all)
+        f_full_m = compute_logit_parity_metrics(f_full, ref_all)
+        f_all = np.concatenate([f_dec, f_ppd, f_full], axis=0)
+        del f_dec, f_ppd, f_full
+        gc.collect()
+        f_ref_all = np.concatenate([ref_all, ref_all, ref_all], axis=0)
+        overall_gate["free_running"] = {
+            "metrics": compute_logit_parity_metrics(f_all, f_ref_all),
+            "decode_metrics": f_dec_m,
+            "prefill_plus_decode_metrics": f_ppd_m,
+            "full_prefill_metrics": f_full_m,
+        }
+        del f_all, f_ref_all
+        gc.collect()
+
+    cpu_logits_path = raw.get("cpu_logits")
+    if cpu_logits_path and Path(cpu_logits_path).is_file():
+        cpu_raw = Path(cpu_logits_path).read_bytes()
+        if len(cpu_raw) == len(ref_raw):
+            cpu_arr = np.frombuffer(cpu_raw, dtype="<f4").reshape(total_tokens, vocab_size)
+            overall_gate["llama_cpu_vs_cuda"] = {
+                "status": "ok",
+                "metrics": compute_logit_parity_metrics(cpu_arr, ref_all),
+            }
+
+    envelope = dict(raw["memory_envelope"])
     if not envelope["within_envelope"]:
         overall_gate["passed"] = False
         overall_gate["failures"].append(
@@ -1755,7 +2288,7 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
         offsets.append(cur)
         cur += len(p["tokens"])
 
-    diag_dtype = torch.float32 if getattr(args, "diag_dtype", "bfloat16") == "float32" else torch.bfloat16
+    diag_dtype = torch.float32 if getattr(args, "diag_dtype", "float32") == "float32" else torch.bfloat16
     _log_stage(
         f"tier2-diag start mode={args.diag_mode} dtype={diag_dtype} triton={use_triton} residency={residency} "
         f"vram_cache_mb={args.vram_cache_mb} ram_cache_mb={args.ram_cache_mb}"
@@ -1988,7 +2521,7 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
 
     report = {
         "diag_mode": args.diag_mode,
-        "diag_dtype": getattr(args, "diag_dtype", "bfloat16"),
+        "diag_dtype": getattr(args, "diag_dtype", "float32"),
         "use_triton": use_triton,
         "residency": residency,
         "prompts": prompt_reports,
@@ -2049,7 +2582,8 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
         load_gguf(
             args.model,
             device=device,
-            dtype=torch.bfloat16,
+            dtype=torch.float32,
+            kv_dtype=torch.float32,
             max_seq_len=args.max_context,
             use_triton=False,
             residency=False,
@@ -2057,7 +2591,7 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
             expected_sha256=args.sha256,
             _verified_stat_token=verified_token,
         ) as model,
-        Engine(model, max_seq_len=args.max_context, residency=False) as engine,
+        Engine(model, max_seq_len=args.max_context, kv_dtype=torch.float32, residency=False) as engine,
     ):
         d0_tokens, d_long_prefix, d_long_decode = _build_tier3_sequences(
             model.config.vocab_size,
@@ -2116,7 +2650,8 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
         load_gguf(
             args.model,
             device=device,
-            dtype=torch.bfloat16,
+            dtype=torch.float32,
+            kv_dtype=torch.float32,
             max_seq_len=args.max_context,
             use_triton=True,
             residency=True,
@@ -2127,6 +2662,7 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
         Engine(
             model,
             max_seq_len=args.max_context,
+            kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
             cache_policy=args.cache_policy,
@@ -2184,7 +2720,8 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
         load_gguf(
             args.model,
             device=device,
-            dtype=torch.bfloat16,
+            dtype=torch.float32,
+            kv_dtype=torch.float32,
             max_seq_len=args.max_context,
             use_triton=True,
             residency=True,
@@ -2195,6 +2732,7 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
         Engine(
             model,
             max_seq_len=args.max_context,
+            kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
             cache_policy=args.cache_policy,
@@ -2296,17 +2834,25 @@ def _run_llama_logits(
     model_path: Path,
     prompts: Sequence[Mapping[str, Any]],
     work_dir: Path,
+    *,
+    tag: str = "tier2",
+    capture_topk: bool = True,
 ) -> tuple[Path, dict[str, Any]]:
-    tokens_txt = work_dir / "tier2_tokens.txt"
+    tokens_txt = work_dir / f"{tag}_tokens.txt"
     tokens_txt.write_text(
         "\n".join(" ".join(str(int(t)) for t in p["tokens"]) for p in prompts) + "\n",
         encoding="utf-8",
     )
-    ref_logits = work_dir / "tier2_ref_logits.f32"
+    ref_logits = work_dir / f"{tag}_ref_logits.f32"
+    ref_topk = work_dir / f"{tag}_ref_topk.q4tk"
+    cmd = [str(llama_logits_bin), str(model_path), str(tokens_txt), str(ref_logits)]
+    if capture_topk:
+        cmd.extend(["--topk-out", str(ref_topk)])
+
     t0 = time.monotonic()
     env = llama_subprocess_env(llama_paths.bin_dir)
     proc = subprocess.Popen(
-        [str(llama_logits_bin), str(model_path), str(tokens_txt), str(ref_logits)],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -2314,12 +2860,44 @@ def _run_llama_logits(
     )
     assert proc.stdout is not None and proc.stderr is not None
     stdout_text, stderr_text = proc.communicate()
-    # Reap handled by communicate(), check /proc or fallback rusage via wait4 if needed; use wait4 next time:
     if proc.returncode != 0:
         raise RuntimeError(
             f"llama-logits failed (rc={proc.returncode}): {(stderr_text or stdout_text).strip()[-1000:]}"
         )
-    return ref_logits, {"elapsed_seconds": round(time.monotonic() - t0, 3)}
+    info: dict[str, Any] = {
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+        "tokens_txt": str(tokens_txt),
+    }
+    if ref_topk.is_file():
+        info["topk_path"] = str(ref_topk)
+    return ref_logits, info
+
+
+def _run_llama_cpu_control(
+    llama_logits_bin: Path,
+    llama_paths: LlamaCppPaths,
+    model_path: Path,
+    tokens_txt: Path,
+    work_dir: Path,
+    *,
+    tag: str = "tier2",
+) -> Path | None:
+    cpu_logits = work_dir / f"{tag}_cpu_logits.f32"
+    env = llama_subprocess_env(llama_paths.bin_dir)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    try:
+        proc = subprocess.run(
+            [str(llama_logits_bin), str(model_path), str(tokens_txt), str(cpu_logits), "--cpu"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0 or not cpu_logits.is_file():
+        return None
+    return cpu_logits
 
 
 def _run_tier2_worker(
@@ -2335,10 +2913,16 @@ def _run_tier2_worker(
     no_verify: bool,
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
+    ref_topk: Path | None = None,
+    cpu_logits: Path | None = None,
+    tag: str = "tier2",
 ) -> dict[str, Any]:
-    prompts_json = work_dir / "tier2_prompts.json"
+    prompts_json = work_dir / f"{tag}_prompts.json"
     prompts_json.write_text(json.dumps(list(prompts), indent=2), encoding="utf-8")
-    out_json = work_dir / "tier2-parity.json"
+    save_dir = work_dir / f"{tag}_logits_cache"
+    save_dir.mkdir(parents=True, exist_ok=True)
+    raw_json = save_dir / f"{tag}_raw.json"
+    out_json = work_dir / ("tier2-parity.json" if tag == "tier2" else f"tier2-{tag}.json")
     w_args = [
         "--worker",
         "tier2",
@@ -2350,9 +2934,18 @@ def _run_tier2_worker(
         str(ref_logits),
         "--max-context",
         str(max_context),
+        "--save-dir",
+        str(save_dir),
+        "--raw-out-json",
+        str(raw_json),
+        "--raw-only",
         "--out-json",
         str(out_json),
     ]
+    if ref_topk is not None:
+        w_args.extend(["--ref-topk", str(ref_topk)])
+    if cpu_logits is not None:
+        w_args.extend(["--cpu-logits", str(cpu_logits)])
     _append_common_worker_args(
         w_args,
         device=device,
@@ -2364,9 +2957,156 @@ def _run_tier2_worker(
     )
 
     res = _run_python_worker(w_args, verified_receipt=verified_receipt)
+    if res.returncode != 0 or not raw_json.is_file():
+        raise RuntimeError(f"Tier 2 worker failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[-1000:]}")
+
+    score_res = _run_python_worker(
+        ["--worker", "tier2-score", "--raw-json", str(raw_json), "--out-json", str(out_json)]
+    )
     if out_json.is_file():
-        return json.loads(out_json.read_text(encoding="utf-8"))
-    raise RuntimeError(f"Tier 2 worker failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[-1000:]}")
+        data: dict[str, Any] = json.loads(out_json.read_text(encoding="utf-8"))
+        shutil.rmtree(save_dir, ignore_errors=True)
+        return data
+    raise RuntimeError(
+        f"Tier 2 scoring worker failed (rc={score_res.returncode}): "
+        f"{(score_res.stderr or score_res.stdout).strip()[-1000:]}"
+    )
+
+
+def _merge_tier2_subreports(original: Mapping[str, Any], heldout: Mapping[str, Any]) -> dict[str, Any]:
+    failures: list[str] = []
+    for label, sub in (("original", original), ("heldout", heldout)):
+        if not sub.get("passed", False):
+            for msg in sub.get("failures", []):
+                failures.append(f"[{label}] {msg}")
+
+    om = original.get("metrics", {})
+    hm = heldout.get("metrics", {})
+    min_cos_vals = [float(x["min_cosine_similarity"]) for x in (om, hm) if x.get("min_cosine_similarity") is not None]
+    mean_cos_vals = [
+        float(x["mean_cosine_similarity"]) for x in (om, hm) if x.get("mean_cosine_similarity") is not None
+    ]
+    max_abs_vals = [float(x["max_abs_error"]) for x in (om, hm) if x.get("max_abs_error") is not None]
+    non_tie_vals = [
+        float(x["non_tie_top1_agreement"]) for x in (om, hm) if x.get("non_tie_top1_agreement") is not None
+    ]
+    tie_top5_vals = [float(x["tie_top5_agreement"]) for x in (om, hm) if x.get("tie_top5_agreement") is not None]
+    top1_vals = [float(x["top1_agreement"]) for x in (om, hm) if x.get("top1_agreement") is not None]
+
+    merged: dict[str, Any] = {
+        "passed": bool(original.get("passed", False)) and bool(heldout.get("passed", False)),
+        "failures": failures,
+        "thresholds": original.get("thresholds", {}),
+        "metrics": {
+            "all_finite": bool(om.get("all_finite", False)) and bool(hm.get("all_finite", False)),
+            "n_tokens": int(om.get("n_tokens", 0)) + int(hm.get("n_tokens", 0)),
+            "vocab_size": om.get("vocab_size") or hm.get("vocab_size"),
+            "min_cosine_similarity": min(min_cos_vals) if min_cos_vals else None,
+            "mean_cosine_similarity": mean(mean_cos_vals) if mean_cos_vals else None,
+            "top1_agreement": min(top1_vals) if top1_vals else None,
+            "non_tie_top1_agreement": min(non_tie_vals) if non_tie_vals else None,
+            "tie_top5_agreement": min(tie_top5_vals) if tie_top5_vals else None,
+            "max_abs_error": max(max_abs_vals) if max_abs_vals else None,
+        },
+        "original": dict(original),
+        "heldout": dict(heldout),
+        "memory_envelope": check_memory_envelope(
+            peak_vram_bytes=max(
+                int(original.get("memory_envelope", {}).get("peak_vram_bytes", 0)),
+                int(heldout.get("memory_envelope", {}).get("peak_vram_bytes", 0)),
+            ),
+            peak_rss_bytes=max(
+                int(original.get("memory_envelope", {}).get("peak_rss_bytes", 0)),
+                int(heldout.get("memory_envelope", {}).get("peak_rss_bytes", 0)),
+            ),
+        ),
+    }
+
+    orc = original.get("router_check")
+    hrc = heldout.get("router_check")
+    if isinstance(orc, Mapping) and isinstance(hrc, Mapping):
+        tot_lt = int(orc.get("total_layer_tokens", 0)) + int(hrc.get("total_layer_tokens", 0))
+        d_cnt = int(orc.get("disagreement_count", 0)) + int(hrc.get("disagreement_count", 0))
+        prob_obs = [
+            float(x["max_prob_gap_observed"])
+            for x in (orc, hrc)
+            if x.get("max_prob_gap_observed") is not None
+        ]
+        logit_obs = [
+            float(x["max_logit_gap_observed"])
+            for x in (orc, hrc)
+            if x.get("max_logit_gap_observed") is not None
+        ]
+        merged["router_check"] = {
+            "passed": bool(orc.get("passed", False)) and bool(hrc.get("passed", False)),
+            "failures": [*orc.get("failures", []), *hrc.get("failures", [])],
+            "max_prob_gap_threshold": orc.get("max_prob_gap_threshold"),
+            "max_logit_gap_threshold": orc.get("max_logit_gap_threshold"),
+            "total_layer_tokens": tot_lt,
+            "disagreement_count": d_cnt,
+            "disagreement_rate": float(d_cnt / tot_lt) if tot_lt > 0 else 0.0,
+            "max_prob_gap_observed": max(prob_obs) if prob_obs else None,
+            "max_logit_gap_observed": max(logit_obs) if logit_obs else None,
+            "original": dict(orc),
+            "heldout": dict(hrc),
+        }
+
+    ofree = (
+        original.get("free_running", {}).get("metrics")
+        if isinstance(original.get("free_running"), Mapping)
+        else None
+    )
+    hfree = (
+        heldout.get("free_running", {}).get("metrics")
+        if isinstance(heldout.get("free_running"), Mapping)
+        else None
+    )
+    if isinstance(ofree, Mapping) and isinstance(hfree, Mapping):
+        f_min_cos = [
+            float(x["min_cosine_similarity"]) for x in (ofree, hfree) if x.get("min_cosine_similarity") is not None
+        ]
+        f_non_tie = [
+            float(x["non_tie_top1_agreement"]) for x in (ofree, hfree) if x.get("non_tie_top1_agreement") is not None
+        ]
+        f_max_abs = [float(x["max_abs_error"]) for x in (ofree, hfree) if x.get("max_abs_error") is not None]
+        merged["free_running"] = {
+            "metrics": {
+                "min_cosine_similarity": min(f_min_cos) if f_min_cos else None,
+                "non_tie_top1_agreement": min(f_non_tie) if f_non_tie else None,
+                "max_abs_error": max(f_max_abs) if f_max_abs else None,
+            },
+            "original": dict(original["free_running"]),
+            "heldout": dict(heldout["free_running"]),
+        }
+
+    ocpu = original.get("llama_cpu_vs_cuda")
+    hcpu = heldout.get("llama_cpu_vs_cuda")
+    if (
+        isinstance(ocpu, Mapping)
+        and ocpu.get("status") == "ok"
+        and isinstance(hcpu, Mapping)
+        and hcpu.get("status") == "ok"
+    ):
+        omc = ocpu["metrics"]
+        hmc = hcpu["metrics"]
+        merged["llama_cpu_vs_cuda"] = {
+            "status": "ok",
+            "metrics": {
+                "min_cosine_similarity": min(
+                    float(omc["min_cosine_similarity"]), float(hmc["min_cosine_similarity"])
+                ),
+                "non_tie_top1_agreement": min(
+                    float(omc["non_tie_top1_agreement"]), float(hmc["non_tie_top1_agreement"])
+                ),
+                "max_abs_error": max(float(omc["max_abs_error"]), float(hmc["max_abs_error"])),
+            },
+            "original": dict(ocpu),
+            "heldout": dict(hcpu),
+        }
+    elif isinstance(ocpu, Mapping):
+        merged["llama_cpu_vs_cuda"] = dict(ocpu)
+
+    return merged
 
 
 def _run_tier3_suite(
@@ -2610,31 +3350,74 @@ def run_benchmark(
         verified_receipt = None if no_verify else _create_verified_receipt(resolved_model, work_dir, sha256=sha256)
 
         try:
-            # 1. Sequential Tier 2 reference logits (llama-logits) -> isolated Tier 2 qwen4_ssd check
-            t_l0 = time.perf_counter()
-            _log_stage("running Tier 2 llama-logits reference...")
-            ref_logits, logits_info = _run_llama_logits(
-                llama_logits_bin, llama_paths, resolved_model, TIER2_PROMPTS, work_dir
-            )
-            _log_stage(f"llama-logits finished in {time.perf_counter() - t_l0:.1f}s")
-            t_t2 = time.perf_counter()
-            _log_stage("running Tier 2 qwen4_ssd parity worker...")
-            tier2_parity = _run_tier2_worker(
-                model_path=resolved_model,
-                prompts=TIER2_PROMPTS,
-                ref_logits=ref_logits,
-                work_dir=work_dir,
-                device=device,
-                max_context=max_context,
-                vram_cache_mb=vram_cache_mb,
-                ram_cache_mb=ram_cache_mb,
-                no_verify=no_verify,
-                sha256=sha256,
-                verified_receipt=verified_receipt,
-            )
-            _log_stage(f"Tier 2 worker finished in {time.perf_counter() - t_t2:.1f}s")
-            if ref_logits.is_file():
-                ref_logits.unlink()
+            # 1. Sequential Tier 2 reference logits (traced CUDA llama-logits) -> isolated Tier 2 replay + score
+            def _eval_tier2_set(tag: str, prompts: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], float]:
+                t_l0 = time.perf_counter()
+                _log_stage(f"running Tier 2 llama-logits reference ({tag})...")
+                ref_logits, logits_info = _run_llama_logits(
+                    llama_logits_bin, llama_paths, resolved_model, prompts, work_dir, tag=tag
+                )
+                elapsed = float(logits_info.get("elapsed_seconds", round(time.perf_counter() - t_l0, 3)))
+                _log_stage(f"llama-logits ({tag}) finished in {time.perf_counter() - t_l0:.1f}s")
+
+                tokens_txt_raw = logits_info.get("tokens_txt")
+                cpu_logits = (
+                    _run_llama_cpu_control(
+                        llama_logits_bin,
+                        llama_paths,
+                        resolved_model,
+                        Path(tokens_txt_raw),
+                        work_dir,
+                        tag=tag,
+                    )
+                    if tokens_txt_raw is not None
+                    else None
+                )
+                ref_topk = Path(logits_info["topk_path"]) if "topk_path" in logits_info else None
+                t_t2 = time.perf_counter()
+                _log_stage(f"running Tier 2 qwen4_ssd parity worker ({tag})...")
+                res = _run_tier2_worker(
+                    model_path=resolved_model,
+                    prompts=prompts,
+                    ref_logits=ref_logits,
+                    work_dir=work_dir,
+                    device=device,
+                    max_context=max_context,
+                    vram_cache_mb=vram_cache_mb,
+                    ram_cache_mb=ram_cache_mb,
+                    no_verify=no_verify,
+                    sha256=sha256,
+                    verified_receipt=verified_receipt,
+                    ref_topk=ref_topk,
+                    cpu_logits=cpu_logits,
+                    tag=tag,
+                )
+                _log_stage(f"Tier 2 worker ({tag}) finished in {time.perf_counter() - t_t2:.1f}s")
+                for tmp_f in (ref_logits, ref_topk, cpu_logits):
+                    if tmp_f is not None and tmp_f.is_file():
+                        tmp_f.unlink()
+                return res, elapsed
+
+            tier2_orig, orig_logits_s = _eval_tier2_set("original", TIER2_PROMPTS)
+            logits_elapsed_s = orig_logits_s
+            if not tier2_orig.get("passed", False):
+                if persistent_out is not None:
+                    (persistent_out / "tier2-parity.json").write_text(
+                        json.dumps(tier2_orig, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                    )
+                raise ParityGateError(f"Tier 2 Parity gate failed: {tier2_orig.get('failures')}")
+
+            if TIER2_HELDOUT_PROMPTS:
+                tier2_held, held_logits_s = _eval_tier2_set("heldout", TIER2_HELDOUT_PROMPTS)
+                logits_elapsed_s += held_logits_s
+                tier2_parity = _merge_tier2_subreports(tier2_orig, tier2_held)
+            else:
+                tier2_parity = tier2_orig
+
+            if persistent_out is not None:
+                (persistent_out / "tier2-parity.json").write_text(
+                    json.dumps(tier2_parity, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                )
             if not tier2_parity.get("passed", False):
                 raise ParityGateError(f"Tier 2 Parity gate failed: {tier2_parity.get('failures')}")
 
@@ -2662,7 +3445,7 @@ def run_benchmark(
                 "size_bytes": resolved_model.stat().st_size,
                 "llama_cpp_dir": str(llama_paths.root_dir),
                 "llama_logits_bin": str(llama_logits_bin),
-                "llama_logits_elapsed_s": logits_info["elapsed_seconds"],
+                "llama_logits_elapsed_s": round(logits_elapsed_s, 3),
             }
 
             if parity_only:
@@ -2727,11 +3510,18 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--worker",
         required=True,
-        choices=("tier2", "tier2-diag", "tier3-ref", "tier3-check", "bench-qwen4"),
+        choices=("tier2", "tier2-score", "tier2-diag", "tier3-ref", "tier3-check", "bench-qwen4"),
     )
-    parser.add_argument("--model", required=True, type=str)
+    parser.add_argument("--model", type=str, default="")
     parser.add_argument("--prompts-json", type=str)
     parser.add_argument("--ref-logits", type=str)
+    parser.add_argument("--ref-topk", type=str, default=None)
+    parser.add_argument("--cpu-logits", type=str, default=None)
+    parser.add_argument("--save-dir", type=str, default=None)
+    parser.add_argument("--raw-out-json", type=str, default=None)
+    parser.add_argument("--raw-json", type=str, default=None)
+    parser.add_argument("--raw-only", action="store_true")
+    parser.add_argument("--break-router", action="store_true")
     parser.add_argument("--ref-meta", type=str)
     parser.add_argument("--out-ref", type=str)
     parser.add_argument("--out-json", required=True, type=str)
@@ -2758,11 +3548,15 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-logits", type=str, default=None)
     parser.add_argument("--compare-npz", type=str, default=None)
     parser.add_argument("--trace-layers", action="store_true")
-    parser.add_argument("--diag-dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    parser.add_argument("--diag-dtype", choices=("bfloat16", "float32"), default="float32")
     args = parser.parse_args(argv)
+    if args.worker != "tier2-score" and not args.model:
+        parser.error(f"--model is required for --worker {args.worker}.")
 
     if args.worker == "tier2":
         return _worker_tier2(args)
+    if args.worker == "tier2-score":
+        return _worker_tier2_score(args)
     if args.worker == "tier2-diag":
         return _worker_tier2_diag(args)
     if args.worker == "tier3-ref":

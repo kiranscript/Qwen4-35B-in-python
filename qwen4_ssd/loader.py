@@ -1100,7 +1100,7 @@ def load_gguf(
     source: str | Path | PinnedGGUFManifest | None = None,
     *,
     device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.float32,
     kv_dtype: torch.dtype | None = None,
     max_seq_len: int | None = None,
     vram_budget_bytes: int | None = None,

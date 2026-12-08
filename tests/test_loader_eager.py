@@ -304,6 +304,14 @@ def test_vram_budget_estimation_and_fail_fast_error(tmp_path: Path, monkeypatch:
     )
     b35 = estimate_vram_budget(fake_header, cfg_35b, dtype=torch.bfloat16, max_seq_len=8192)
     assert b35.q5_fold_delta_bytes == 20 * (2048 * 512 // 32) * 12
+    b35_fp32 = estimate_vram_budget(
+        fake_header,
+        cfg_35b,
+        dtype=torch.float32,
+        kv_dtype=torch.float32,
+        max_seq_len=8192,
+    )
+    assert b35_fp32.total_bytes < 4 * 1024**3
 
     # Fail-fast check raises VRAMBudgetError(MemoryError) with itemized table
     with pytest.raises(VRAMBudgetError) as exc_info:
@@ -968,6 +976,19 @@ def test_quantized_tiny_gguf_fp32_exact_and_engine_vram_budget(tmp_path: Path) -
 
             assert float((got - ref).abs().max().item()) <= 1e-4
             assert float(F.cosine_similarity(got, ref, dim=-1).min().item()) >= 0.99999
+
+    with (
+        load_gguf(
+            gguf_path,
+            device="cpu",
+            max_seq_len=64,
+            use_triton=False,
+            expected_sha256=digest,
+        ) as default_model,
+        Engine(default_model, max_seq_len=64) as default_engine,
+    ):
+        assert default_model.dtype == torch.float32
+        assert default_engine.state.kv_dtype == torch.float32
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton parity")

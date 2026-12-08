@@ -769,20 +769,28 @@ def test_benchmark_end_to_end_synthetic_gguf_subprocesses(tmp_path: Path, monkey
     fake_logits_bin = tmp_path / "fake_llama_logits.py"
     fake_logits_bin.write_text(
         f"""#!{sys.executable}
-import pathlib, sys
+import argparse, pathlib, struct, sys
 import numpy as np
 import torch
 from qwen4_ssd import Engine, load_gguf
 
-model_path, tokens_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+parser = argparse.ArgumentParser()
+parser.add_argument("model_path")
+parser.add_argument("tokens_path")
+parser.add_argument("out_path")
+parser.add_argument("--topk-out", default=None)
+parser.add_argument("--cpu", action="store_true")
+args = parser.parse_args()
+
 prompts = [
     [int(x) for x in line.split()]
-    for line in pathlib.Path(tokens_path).read_text().splitlines()
+    for line in pathlib.Path(args.tokens_path).read_text().splitlines()
     if line.strip()
 ]
 rows = []
+topk_rows = []
 with load_gguf(
-    model_path,
+    args.model_path,
     device="cpu",
     dtype=torch.float32,
     use_io_uring=False,
@@ -790,13 +798,30 @@ with load_gguf(
     residency=False,
     verify=False,
 ) as model:
-    with Engine(model, max_seq_len=64, residency=False) as eng:
+    step_layers = []
+    if args.topk_out is not None:
+        for layer in model.layers:
+            mlp = layer.mlp
+            orig_route = mlp.route
+            def _rec_route(x, _orig=orig_route):
+                tw, ti = _orig(x)
+                step_layers.append(ti[0].to(torch.int32).cpu().numpy())
+                return tw, ti
+            mlp.route = _rec_route
+    with Engine(model, max_seq_len=64, kv_dtype=torch.float32, residency=False) as eng:
         for p in prompts:
             eng.reset()
             for tok in p:
+                step_layers.clear()
                 rows.append(eng.decode_step(tok).float().numpy())
+                if args.topk_out is not None:
+                    topk_rows.append(np.stack(step_layers, axis=0))
 arr = np.stack(rows, axis=0).astype("<f4")
-pathlib.Path(out_path).write_bytes(arr.tobytes())
+pathlib.Path(args.out_path).write_bytes(arr.tobytes())
+if args.topk_out is not None:
+    tk_arr = np.stack(topk_rows, axis=0).astype("<i4")
+    header = struct.pack("<iiii", 0x5134544B, int(tk_arr.shape[0]), int(tk_arr.shape[1]), int(tk_arr.shape[2]))
+    pathlib.Path(args.topk_out).write_bytes(header + tk_arr.tobytes())
 """,
         encoding="utf-8",
     )
@@ -826,12 +851,19 @@ print(json.dumps([
         {"name": "python_code", "tokens": [4, 8, 12, 16, 20, 24, 28, 32]},
         {"name": "ple_eos_reset", "tokens": [5, 9, 2, 13, 17, 2, 21, 25]},
     )
+    tiny_heldout = (
+        {"name": "heldout_math", "tokens": [6, 10, 14, 18, 22, 26, 30, 34]},
+        {"name": "heldout_non_english", "tokens": [9, 13, 17, 21, 25, 29, 33, 37]},
+        {"name": "heldout_dialogue", "tokens": [10, 14, 2, 18, 22, 2, 26, 30]},
+    )
     assert len(TIER2_PROMPTS) == 3
 
     import qwen4_ssd.benchmark as bench_mod
 
+    assert len(bench_mod.TIER2_HELDOUT_PROMPTS) == 3
     monkeypatch.setattr(bench_mod, "compile_llama_logits", lambda *a, **kw: fake_logits_bin)
     monkeypatch.setattr(bench_mod, "TIER2_PROMPTS", tiny_prompts)
+    monkeypatch.setattr(bench_mod, "TIER2_HELDOUT_PROMPTS", tiny_heldout)
     # Use a test-sized Tier 3 depth + chunk size matching tiny GGUF (max_position_embeddings=64, indexer_budget=8)
     monkeypatch.setenv("QWEN4_BENCH_TIER3_DEPTH", "16")
     monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
@@ -870,7 +902,13 @@ print(json.dumps([
     )
     assert rc == 0
     report = json.loads((out_dir / "benchmark-report.json").read_text(encoding="utf-8"))
-    assert report["parity"]["tier2"]["passed"] is True
+    tier2 = report["parity"]["tier2"]
+    assert tier2["passed"] is True
+    assert tier2["original"]["passed"] is True
+    assert tier2["heldout"]["passed"] is True
+    assert tier2["router_check"]["passed"] is True
+    assert tier2["original"]["free_running"]["metrics"]["all_finite"] is True
+    assert tier2["original"]["llama_cpu_vs_cuda"]["status"] == "ok"
     assert report["parity"]["tier3"]["passed"] is True
     assert "cold_tg128_d0" in report["qwen4_ssd"]["cells"]
     assert "warm_tg128_d0" in report["qwen4_ssd"]["cells"]
@@ -1120,6 +1158,301 @@ def test_tier2_diag_worker_paths_and_npz_diff(tmp_path: Path, monkeypatch: pytes
         assert "p0_l0_dec_topk" in trace_z
         assert "p0_l0_dec_margin9" in trace_z
         assert trace_z["p0_l0_dec_mlp_in"].dtype == np.float32
+
+
+def test_tier2_router_check_negative_control_and_heldout_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import struct
+    import sys
+    from typing import Any, cast
+
+    import numpy as np
+    import torch
+
+    from qwen4_ssd import Engine, load_gguf
+    from qwen4_ssd.benchmark import (
+        TIER2_ROUTER_MAX_LOGIT_GAP,
+        TIER2_ROUTER_MAX_PROB_GAP,
+        TOPK_TRACE_MAGIC,
+        ParityGateError,
+        _worker_main,
+        evaluate_tier2_router_check,
+        run_benchmark,
+    )
+
+    assert TIER2_ROUTER_MAX_PROB_GAP == pytest.approx(0.0025)
+    assert TIER2_ROUTER_MAX_LOGIT_GAP == pytest.approx(0.25)
+
+    # 1. Unit checks on evaluate_tier2_router_check boundary & failure paths.
+    r_empty = evaluate_tier2_router_check([], total_layer_tokens=0)
+    assert r_empty["passed"] is False
+
+    r_zero = evaluate_tier2_router_check([], total_layer_tokens=2400)
+    assert r_zero["passed"] is True
+    assert r_zero["disagreement_count"] == 0
+    assert r_zero["disagreement_rate"] == pytest.approx(0.0)
+
+    r_near = evaluate_tier2_router_check(
+        [{"prob_gap": 0.0024, "logit_gap": 0.24, "max_llama_rank": 9}],
+        total_layer_tokens=2400,
+    )
+    assert r_near["passed"] is True
+
+    r_prob_fail = evaluate_tier2_router_check(
+        [{"prob_gap": 0.00251, "logit_gap": 0.20, "max_llama_rank": 9}],
+        total_layer_tokens=2400,
+    )
+    assert r_prob_fail["passed"] is False
+    assert any("max_prob_gap" in msg for msg in r_prob_fail["failures"])
+
+    r_logit_fail = evaluate_tier2_router_check(
+        [{"prob_gap": 0.0020, "logit_gap": 0.251, "max_llama_rank": 9}],
+        total_layer_tokens=2400,
+    )
+    assert r_logit_fail["passed"] is False
+    assert any("max_logit_gap" in msg for msg in r_logit_fail["failures"])
+
+    r_nan = evaluate_tier2_router_check(
+        [{"prob_gap": float("nan"), "logit_gap": 0.1, "max_llama_rank": 8}],
+        total_layer_tokens=10,
+    )
+    assert r_nan["passed"] is False
+
+    # 2. Isolated --worker tier2 --raw-only + --worker tier2-score negative control (--break-router).
+    gguf_path = tmp_path / "tiny_ctrl.gguf"
+    _write_tiny_benchmark_gguf(gguf_path, seed=29)
+    prompts: list[dict[str, Any]] = [
+        {"name": "p0", "tokens": [3, 7, 11, 15, 19, 23]},
+        {"name": "p1", "tokens": [4, 8, 12, 16, 20, 24]},
+    ]
+    prompts_json = tmp_path / "ctrl_prompts.json"
+    prompts_json.write_text(json.dumps(prompts), encoding="utf-8")
+
+    ref_logits_path = tmp_path / "ctrl_ref.f32"
+    ref_topk_path = tmp_path / "ctrl_ref.q4tk"
+    rows = []
+    topk_rows = []
+    with load_gguf(
+        gguf_path,
+        device="cpu",
+        dtype=torch.float32,
+        kv_dtype=torch.float32,
+        use_io_uring=False,
+        use_triton=False,
+        residency=False,
+        verify=False,
+    ) as ref_model:
+        step_layers: list[np.ndarray] = []
+        for layer in ref_model.layers:
+            mlp = cast(Any, layer.mlp)
+            orig_route = mlp.route
+
+            def _rec_route(x: torch.Tensor, _orig: Any = orig_route) -> tuple[torch.Tensor, torch.Tensor]:
+                tw, ti = _orig(x)
+                step_layers.append(ti[0].to(torch.int32).cpu().numpy())
+                return tw, ti
+
+            mlp.route = _rec_route
+        with Engine(ref_model, max_seq_len=32, kv_dtype=torch.float32, residency=False) as ref_eng:
+            for p in prompts:
+                ref_eng.reset()
+                for tok in p["tokens"]:
+                    step_layers.clear()
+                    rows.append(ref_eng.decode_step(int(tok)).float().numpy())
+                    topk_rows.append(np.stack(step_layers, axis=0))
+
+    ref_logits_path.write_bytes(np.stack(rows, axis=0).astype("<f4").tobytes())
+    tk_arr = np.stack(topk_rows, axis=0).astype("<i4")
+    ref_topk_path.write_bytes(
+        struct.pack("<iiii", TOPK_TRACE_MAGIC, int(tk_arr.shape[0]), int(tk_arr.shape[1]), int(tk_arr.shape[2]))
+        + tk_arr.tobytes()
+    )
+
+    monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
+    clean_save = tmp_path / "clean_save"
+    clean_raw = tmp_path / "clean_raw.json"
+    clean_out = tmp_path / "clean_out.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier2",
+                "--model",
+                str(gguf_path),
+                "--prompts-json",
+                str(prompts_json),
+                "--ref-logits",
+                str(ref_logits_path),
+                "--ref-topk",
+                str(ref_topk_path),
+                "--save-dir",
+                str(clean_save),
+                "--raw-out-json",
+                str(clean_raw),
+                "--raw-only",
+                "--out-json",
+                str(clean_out),
+                "--device",
+                "cpu",
+                "--max-context",
+                "32",
+                "--vram-cache-mb",
+                "0.25",
+                "--ram-cache-mb",
+                "0.25",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+    assert not clean_out.exists()
+    assert _worker_main(["--worker", "tier2-score", "--raw-json", str(clean_raw), "--out-json", str(clean_out)]) == 0
+    clean_rep = json.loads(clean_out.read_text(encoding="utf-8"))
+    assert clean_rep["passed"] is True
+    assert clean_rep["router_check"]["passed"] is True
+
+    brk_save = tmp_path / "brk_save"
+    brk_raw = tmp_path / "brk_raw.json"
+    brk_out = tmp_path / "brk_out.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier2",
+                "--model",
+                str(gguf_path),
+                "--prompts-json",
+                str(prompts_json),
+                "--ref-logits",
+                str(ref_logits_path),
+                "--ref-topk",
+                str(ref_topk_path),
+                "--save-dir",
+                str(brk_save),
+                "--raw-out-json",
+                str(brk_raw),
+                "--raw-only",
+                "--break-router",
+                "--out-json",
+                str(brk_out),
+                "--device",
+                "cpu",
+                "--max-context",
+                "32",
+                "--vram-cache-mb",
+                "0.25",
+                "--ram-cache-mb",
+                "0.25",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+    assert _worker_main(["--worker", "tier2-score", "--raw-json", str(brk_raw), "--out-json", str(brk_out)]) == 1
+    brk_rep = json.loads(brk_out.read_text(encoding="utf-8"))
+    assert brk_rep["passed"] is False
+    assert brk_rep["router_check"]["passed"] is False
+    assert any("[router]" in f for f in brk_rep["failures"])
+
+    # 3. Failing held-out set aborts run_benchmark even when the original set passes.
+    fake_llama = _make_fake_llama_cpp_tree(tmp_path / "llama_held_fail")
+    held_fail_bin = tmp_path / "fake_llama_heldout_fail.py"
+    held_fail_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, pathlib, struct
+import numpy as np
+import torch
+from qwen4_ssd import Engine, load_gguf
+
+parser = argparse.ArgumentParser()
+parser.add_argument("model_path")
+parser.add_argument("tokens_path")
+parser.add_argument("out_path")
+parser.add_argument("--topk-out", default=None)
+parser.add_argument("--cpu", action="store_true")
+args = parser.parse_args()
+
+prompts = [
+    [int(x) for x in line.split()]
+    for line in pathlib.Path(args.tokens_path).read_text().splitlines()
+    if line.strip()
+]
+rows, topk_rows = [], []
+is_heldout = "heldout" in pathlib.Path(args.tokens_path).name
+with load_gguf(
+    args.model_path,
+    device="cpu",
+    dtype=torch.float32,
+    use_io_uring=False,
+    use_triton=False,
+    residency=False,
+    verify=False,
+) as model:
+    step_layers = []
+    if args.topk_out is not None:
+        for layer in model.layers:
+            mlp = layer.mlp
+            orig_route = mlp.route
+            def _rec_route(x, _orig=orig_route):
+                tw, ti = _orig(x)
+                step_layers.append(ti[0].to(torch.int32).cpu().numpy())
+                return tw, ti
+            mlp.route = _rec_route
+    with Engine(model, max_seq_len=64, kv_dtype=torch.float32, residency=False) as eng:
+        for p in prompts:
+            eng.reset()
+            for tok in p:
+                step_layers.clear()
+                row = eng.decode_step(tok).float().numpy()
+                if is_heldout and not args.cpu:
+                    row = -row
+                rows.append(row)
+                if args.topk_out is not None:
+                    topk_rows.append(np.stack(step_layers, axis=0))
+pathlib.Path(args.out_path).write_bytes(np.stack(rows, axis=0).astype("<f4").tobytes())
+if args.topk_out is not None:
+    tk_arr = np.stack(topk_rows, axis=0).astype("<i4")
+    header = struct.pack("<iiii", 0x5134544B, int(tk_arr.shape[0]), int(tk_arr.shape[1]), int(tk_arr.shape[2]))
+    pathlib.Path(args.topk_out).write_bytes(header + tk_arr.tobytes())
+""",
+        encoding="utf-8",
+    )
+    held_fail_bin.chmod(0o755)
+
+    import qwen4_ssd.benchmark as bench_mod
+
+    monkeypatch.setattr(bench_mod, "compile_llama_logits", lambda *a, **kw: held_fail_bin)
+    monkeypatch.setattr(
+        bench_mod,
+        "TIER2_PROMPTS",
+        ({"name": "p0", "tokens": [3, 7, 11, 15, 19, 23]},),
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "TIER2_HELDOUT_PROMPTS",
+        ({"name": "h0", "tokens": [6, 10, 14, 18, 22, 26]},),
+    )
+    fail_out = tmp_path / "held_fail_out"
+    with pytest.raises(ParityGateError):
+        run_benchmark(
+            model=gguf_path,
+            llama_cpp_dir=fake_llama,
+            device="cpu",
+            max_context=64,
+            vram_cache_mb=0.25,
+            ram_cache_mb=0.25,
+            reps=1,
+            no_verify=True,
+            parity_only=True,
+            out_dir=fail_out,
+        )
+    saved_t2 = json.loads((fail_out / "tier2-parity.json").read_text(encoding="utf-8"))
+    assert saved_t2["passed"] is False
+    assert saved_t2["original"]["passed"] is True
+    assert saved_t2["heldout"]["passed"] is False
+
 
 
 

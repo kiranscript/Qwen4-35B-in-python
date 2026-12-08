@@ -431,7 +431,7 @@ def dequantize_q4_0_rows(
     table: np.ndarray | torch.Tensor,
     row_ids: np.ndarray | torch.Tensor | Sequence[int] | None = None,
     *,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Fast vectorized CPU row-gather + ``Q4_0`` dequantization for ``token_embd`` and ``PLE table`` slices."""
     if isinstance(table, np.ndarray):

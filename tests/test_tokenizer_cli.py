@@ -802,6 +802,8 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
             cache_policy="lru",
             prefetch=False,
         ) as ref_engine:
+            assert ref_model.dtype == torch.float32
+            assert ref_engine.state.kv_dtype == torch.float32
             p_ids = tokenizer.encode_chat_prompt("hello")
             logits = ref_engine.prefill(p_ids)[-1]
             gen_ids: list[int] = []
