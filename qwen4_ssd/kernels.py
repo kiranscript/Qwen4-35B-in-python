@@ -543,6 +543,82 @@ def triton_quant_linear(
 
 
 @triton.jit
+def _deltanet_scan_kernel(
+    q: tl.tensor,
+    k: tl.tensor,
+    v: tl.tensor,
+    log_decay: tl.tensor,
+    beta: tl.tensor,
+    state: tl.tensor,
+    out: tl.tensor,
+    steps: tl.tensor,
+    HEADS: tl.constexpr,
+    DIM_K: tl.constexpr,
+    DIM_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+) -> None:
+    # Every value column of a head's state updates independently, so one program owns BLOCK_V columns.
+    head = tl.program_id(0)
+    k_offs = tl.arange(0, BLOCK_K)
+    v_offs = tl.program_id(1) * BLOCK_V + tl.arange(0, BLOCK_V)
+    k_mask, v_mask = k_offs < DIM_K, v_offs < DIM_V
+    state_ptrs = state + head * DIM_K * DIM_V + k_offs[:, None] * DIM_V + v_offs[None, :]
+    r = tl.load(state_ptrs, mask=k_mask[:, None] & v_mask[None, :], other=0.0)
+    for t in range(steps):
+        row = t * HEADS + head
+        k_t = tl.load(k + row * DIM_K + k_offs, mask=k_mask, other=0.0)
+        r = r * tl.exp(tl.load(log_decay + row))
+        v_t = tl.load(v + row * DIM_V + v_offs, mask=v_mask, other=0.0)
+        delta = (v_t - tl.sum(r * k_t[:, None], axis=0)) * tl.load(beta + row)
+        r = r + k_t[:, None] * delta[None, :]
+        q_t = tl.load(q + row * DIM_K + k_offs, mask=k_mask, other=0.0)
+        tl.store(out + row * DIM_V + v_offs, tl.sum(r * q_t[:, None], axis=0), mask=v_mask)
+    tl.store(state_ptrs, r, mask=k_mask[:, None] & v_mask[None, :])
+
+
+def triton_deltanet_scan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_decay: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+) -> torch.Tensor:
+    """Run the gated delta-rule recurrence over ``(steps, heads, dim)`` inputs and update ``state`` in place.
+
+    All tensors are CUDA ``float32``; ``state`` is ``(heads, dim_k, dim_v)``.
+    """
+    steps, heads, dim_k = q.shape
+    dim_v = v.shape[-1]
+    inputs = (q, k, v, log_decay, beta, state)
+    if any(not t.is_cuda or t.dtype != torch.float32 for t in inputs):
+        raise ValueError("DeltaNet scan expects float32 CUDA tensors.")
+    if k.shape != q.shape or v.shape[:2] != (steps, heads) or state.shape != (heads, dim_k, dim_v):
+        raise ValueError("DeltaNet scan shapes do not agree.")
+    if log_decay.shape != (steps, heads) or beta.shape != (steps, heads) or not state.is_contiguous():
+        raise ValueError("Expected one decay and beta per step and head, and a contiguous state.")
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    block_v = 16
+    _deltanet_scan_kernel[(heads, triton.cdiv(dim_v, block_v))](
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        log_decay.contiguous(),
+        beta.contiguous(),
+        state,
+        out,
+        steps,
+        HEADS=heads,
+        DIM_K=dim_k,
+        DIM_V=dim_v,
+        BLOCK_K=triton.next_power_of_2(dim_k),
+        BLOCK_V=block_v,
+    )
+    return out
+
+
+@triton.jit
 def _indexed_expert_matvec(
     x: tl.tensor,
     bank: tl.tensor,

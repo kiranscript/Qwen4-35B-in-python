@@ -1028,7 +1028,9 @@ def _load_deltanet_tensor(
         return
     if suffix == "ssm_out.weight":
         assign("out_proj.weight", payload)
-        cast(GatedDeltaNet, modules[prefix]).ssm_out_gguf_v_order = True
+        deltanet = cast(GatedDeltaNet, modules[prefix])
+        deltanet.ssm_out_gguf_v_order = True
+        deltanet.use_triton = use_triton
         return
     raise ValueError(f"Unsupported DeltaNet GGUF tensor blk.{layer_idx}.{suffix!r}.")
 

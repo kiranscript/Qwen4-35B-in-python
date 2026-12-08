@@ -610,3 +610,37 @@ def test_fold_a_single_q5_block_at_a_byte_offset(device: str) -> None:
     assert torch.equal(folded[:2], raw[:2])
     direct = dequantize_q5_0(raw)
     assert torch.equal(dequantize_q8_0(folded).view(torch.int32), direct.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("heads,dim_k,dim_v", [(4, 12, 20), (32, 128, 128)])
+def test_deltanet_scan_matches_the_python_recurrence_across_chunks(heads: int, dim_k: int, dim_v: int) -> None:
+    from qwen4_ssd.kernels import triton_deltanet_scan
+
+    steps = 40
+    gen = torch.Generator(device="cpu").manual_seed(7)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=gen).cuda()
+
+    q, k = rand(steps, heads, dim_k) / dim_k**0.5, rand(steps, heads, dim_k) / dim_k**0.5
+    v = rand(steps, heads, dim_v)
+    log_decay = -torch.rand((steps, heads), generator=gen).cuda() * 0.2
+    beta = torch.rand((steps, heads), generator=gen).cuda()
+    initial = rand(heads, dim_k, dim_v) * 0.1
+
+    recurrent = initial.clone()
+    expected = torch.empty_like(v)
+    for t in range(steps):
+        recurrent = recurrent * log_decay[t].exp()[:, None, None]
+        delta = (v[t] - (recurrent * k[t].unsqueeze(-1)).sum(dim=-2)) * beta[t].unsqueeze(-1)
+        recurrent = recurrent + k[t].unsqueeze(-1) * delta.unsqueeze(-2)
+        expected[t] = (recurrent * q[t].unsqueeze(-1)).sum(dim=-2)
+
+    state = initial.clone()
+    chunks = [
+        triton_deltanet_scan(q[a:b], k[a:b], v[a:b], log_decay[a:b], beta[a:b], state)
+        for a, b in ((0, 1), (1, 2), (2, 29), (29, steps))
+    ]
+    torch.testing.assert_close(torch.cat(chunks), expected, rtol=0, atol=2e-5)
+    torch.testing.assert_close(state, recurrent, rtol=0, atol=2e-5)
