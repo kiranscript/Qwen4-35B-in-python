@@ -57,12 +57,13 @@ Measured on an RTX 3050 Laptop GPU (4 GB) with 6 GB of WSL2 RAM, with the quick-
 | | |
 |---|---|
 | Writing a reply | 1.5-2.0 tokens/s |
-| Reading a short prompt | 5-8 tokens/s (5.5-6.4 on this release) |
+| Reading a short prompt | 5-8 tokens/s (5.0-6.4 on this release) |
 | Peak VRAM | 2.9 GB |
 | Peak RAM | 2.4 GB |
 | Startup | about 1 minute |
 
 Your speed depends heavily on your SSD. `uv run qwen4-ssd bench-ssd` measures it without needing the model.
+Its predicted tokens/s are optimistic: on this machine it predicts 3.5-8, well above the measured speed.
 
 In a 60-token comparison with llama.cpp's GPU build on the same weight file, this engine picked the same next
 token 57 times (95%). That is a small agreement test, not a quality score. It was run on the development
