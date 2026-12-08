@@ -147,3 +147,14 @@ def test_nonfinite_duration_is_rejected_before_accessing_drive(tmp_path: Path, d
     occupied = tmp_path / "regular-file"
     occupied.touch()
     assert main(["bench-ssd", "--duration", duration, "--dir", str(occupied)]) == 2
+
+
+def test_prediction_matches_the_measured_reference_machine() -> None:
+    """The reference laptop probes ~2.0 GB/s and ~0.54 ms, and measured 2.4 tok/s decode and 42 tok/s pp512."""
+    from qwen4_ssd.cli import predict_qwen4_q4_0_tok_s
+
+    pred = predict_qwen4_q4_0_tok_s(2.0, 0.54)
+    assert pred["decode_warm_tok_s"] == pytest.approx(2.4, rel=0.05)
+    assert pred["prefill_pp512_tok_s"] == pytest.approx(42.0, rel=0.05)
+    # A faster SSD cannot lift decode past what the GPU and host were measured to do per token.
+    assert predict_qwen4_q4_0_tok_s(14.0, 0.05)["decode_warm_tok_s"] < 3.0
