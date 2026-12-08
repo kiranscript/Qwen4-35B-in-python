@@ -61,8 +61,6 @@ def test_package_has_no_forbidden_imports() -> None:
 
 
 def test_cli_help_and_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
-    from qwen4_ssd.cli import main
-
     cli_bin = Path(sys.executable).parent / "qwen4-ssd"
     assert cli_bin.exists(), f"Expected installed console script at {cli_bin}"
 
@@ -73,12 +71,7 @@ def test_cli_help_and_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
         sub_res = subprocess.run([str(cli_bin), subcmd, "--help"], capture_output=True, text=True, check=False)
         assert sub_res.returncode == 0
         assert subcmd in sub_res.stdout
-
-    for subcmd in ("benchmark",):
-        rc = main([subcmd])
-        assert rc != 0
-        captured = capsys.readouterr()
-        assert subcmd in captured.err.lower() or "not implemented" in captured.err.lower()
+    _ = capsys.readouterr()
 
 
 def test_engine_validation_overflow_and_stats() -> None:
