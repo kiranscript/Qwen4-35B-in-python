@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -179,7 +180,8 @@ class BlockReader:
     """Batched O_DIRECT reads. Requests and results have matching order.
 
     Supply (offset, length) for bytes or (offset, length, writable_destination)
-    to fill a caller-owned buffer. Async and foreground batches share one queue.
+    to fill a caller-owned buffer. One driver thread runs every batch. A blocking
+    ``read_batch`` overtakes queued async batches at the next wave boundary.
     """
 
     def __init__(self, path: Path, fd: int, queue_depth: int, pin_memory: bool, lib: ctypes.CDLL | None) -> None:
@@ -197,6 +199,7 @@ class BlockReader:
         self._pread = None if self._ring else ThreadPoolExecutor(max_workers=queue_depth)
         # The driver owns the ring and bounce slots until every completion in a wave arrives.
         self._driver = ThreadPoolExecutor(max_workers=1)
+        self._urgent: deque[tuple[tuple[ReadRequest, ...], Future[list[ReadResult]]]] = deque()
 
     def _prepare(self, request: ReadRequest, slot: int) -> _Read:
         if len(request) not in (2, 3):
@@ -269,12 +272,28 @@ class BlockReader:
             results.extend(self._read_wave(requests[start : start + self.queue_depth]))
         return results
 
+    def _serve_urgent(self) -> float:
+        """Run waiting blocking reads on the driver thread and return the seconds spent."""
+        t0 = time.perf_counter()
+        while self._urgent:
+            requests, future = self._urgent.popleft()
+            try:
+                future.set_result(self._read_batch(requests))
+            except BaseException as exc:
+                future.set_exception(exc)
+        return time.perf_counter() - t0
+
     def _run_timed_batch(self, requests: Sequence[ReadRequest], handle: AsyncReadHandle) -> list[ReadResult]:
         t0 = time.perf_counter()
+        urgent_seconds = 0.0
         try:
-            return self._read_batch(requests)
+            results: list[ReadResult] = []
+            for start in range(0, len(requests), self.queue_depth):
+                urgent_seconds += self._serve_urgent()
+                results.extend(self._read_wave(requests[start : start + self.queue_depth]))
+            return results
         finally:
-            handle.elapsed_seconds = time.perf_counter() - t0
+            handle.elapsed_seconds = time.perf_counter() - t0 - urgent_seconds
 
     def submit_async(self, requests: Sequence[ReadRequest]) -> AsyncReadHandle:
         with self._state_lock:
@@ -294,7 +313,13 @@ class BlockReader:
         return handle.future.result()
 
     def read_batch(self, requests: Sequence[ReadRequest]) -> list[ReadResult]:
-        return self.wait_async(self.submit_async(requests))
+        future: Future[list[ReadResult]] = Future()
+        with self._state_lock:
+            if self.closed:
+                raise ValueError("BlockReader is closed.")
+            self._urgent.append((tuple(requests), future))
+            self._driver.submit(self._serve_urgent)
+        return future.result()
 
     def read(self, offset: int, length: int) -> bytes:
         result = self.read_batch([(offset, length)])[0]

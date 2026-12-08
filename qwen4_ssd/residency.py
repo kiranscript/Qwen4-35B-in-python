@@ -703,16 +703,29 @@ class ResidencyManager:
             miss_slots.append(self.vram_slots + staged_idx_by_key[key])
             miss_weights.append(weight)
 
-        demand_bufs = self._read_experts_into_bounce(nvme_miss_keys)
-        for key in nvme_miss_keys:
-            miss_sources.append((staged_idx_by_key[key], demand_bufs[key]))
-
         x_1d = hidden_states[0]
         if self._is_cuda:
             assert self._copy_stream is not None
             compute_stream = torch.cuda.current_stream(self.device)
+            # Staging copies must follow earlier work that used those slots, but not this layer's hits.
+            earlier_compute = compute_stream.record_event()
+            # Launch the VRAM hits before blocking on NVMe so the GPU works while the misses are read.
+            out_acc = (
+                self._compute_slots(
+                    x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                )
+                if hit_slots
+                else None
+            )
+
+        demand_bufs = self._read_experts_into_bounce(nvme_miss_keys)
+        for key in nvme_miss_keys:
+            miss_sources.append((staged_idx_by_key[key], demand_bufs[key]))
+
+        if self._is_cuda:
+            assert self._copy_stream is not None
             if miss_sources:
-                self._copy_stream.wait_stream(compute_stream)
+                self._copy_stream.wait_event(earlier_compute)
                 with torch.cuda.stream(self._copy_stream):
                     for s_idx, cpu_src in miss_sources:
                         self.staging[s_idx].copy_(cpu_src, non_blocking=True)
@@ -724,13 +737,6 @@ class ResidencyManager:
                         self._prefetch_copy_done[pf_buf_set].record(self._copy_stream)
                         self._prefetch_copy_recorded[pf_buf_set] = True
 
-            out_acc = (
-                self._compute_slots(
-                    x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
-                )
-                if hit_slots
-                else None
-            )
             if miss_slots:
                 compute_stream.wait_stream(self._copy_stream)
                 miss_acc = self._compute_slots(

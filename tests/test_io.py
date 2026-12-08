@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -351,3 +352,36 @@ def test_pending_reads_leave_capacity_for_foreground_reads(tmp_path: Path, use_i
         assert reader.read(32, 4000) == payload[32:4032]
         assert reader.wait_async(background) == [payload[o : o + n] for o, n in requests]
         assert reader.max_inflight_observed <= 2
+
+
+def test_blocking_read_overtakes_queued_async_waves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _make_deterministic_bytes(64 * 4096, seed=303)
+    file_path = tmp_path / "priority.bin"
+    file_path.write_bytes(payload)
+
+    first_wave_started, release_first_wave = threading.Event(), threading.Event()
+    waves: list[int] = []
+    with open_block_reader(file_path, use_io_uring=False, queue_depth=2) as reader:
+        read_wave = reader._read_wave
+
+        def gated(requests):  # type: ignore[no-untyped-def]
+            waves.append(requests[0][0])
+            if len(waves) == 1:
+                first_wave_started.set()
+                assert release_first_wave.wait(timeout=10)
+            return read_wave(requests)
+
+        monkeypatch.setattr(reader, "_read_wave", gated)
+        background = reader.submit_async([(i * 4096, 4096) for i in range(6)])
+        assert first_wave_started.wait(timeout=10)
+        urgent: list[bytes] = []
+        caller = threading.Thread(target=lambda: urgent.extend(reader.read_batch([(40 * 4096, 4096)])))
+        caller.start()
+        while not reader._urgent:
+            pass
+        release_first_wave.set()
+        caller.join(timeout=10)
+        assert urgent == [payload[40 * 4096 : 41 * 4096]]
+        assert reader.wait_async(background) == [payload[i * 4096 : (i + 1) * 4096] for i in range(6)]
+
+    assert waves == [0, 40 * 4096, 2 * 4096, 4 * 4096]
