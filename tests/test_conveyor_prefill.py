@@ -57,7 +57,7 @@ def _make_tiny_hybrid_config(*, vocab_size: int = 64, num_experts: int = 6, top_
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_chunked_prefill_matches_single_shot_and_return_last_only(device: str) -> None:
+def test_conveyor_prefill_matches_single_shot_and_return_last_only(device: str) -> None:
     torch.manual_seed(1337)
     cfg = _make_tiny_hybrid_config(vocab_size=64)
     model = Qwen4Model(cfg)
@@ -808,3 +808,14 @@ def test_single_buffered_staging_slots_1_fallback(tmp_path: Path, device: str) -
         out = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
         torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (0, 0, 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for VRAM peak counters")
+def test_engine_reset_starts_a_new_peak_vram_window() -> None:
+    model = Qwen4Model(_make_tiny_hybrid_config(vocab_size=64)).to("cuda")
+    with Engine(model, max_seq_len=16) as engine:
+        spike = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        del spike
+        before = engine.stats().peak_vram_bytes
+        engine.reset()
+        assert engine.stats().peak_vram_bytes <= before - 60 * 1024 * 1024

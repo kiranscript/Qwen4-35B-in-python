@@ -243,7 +243,7 @@ def test_tier3_parity_gate_tolerances_and_memory_envelope() -> None:
         enforce_parity_gates({"passed": True, "failures": []}, g_ram)
 
 
-def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
+def test_baseline_commands_and_transparent_oom_refusal_envelope_handling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
@@ -252,7 +252,7 @@ def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
     from qwen4_ssd.benchmark import (
         baseline_llama_bench_command,
         detect_magnitude_binary,
-        run_competitor_benchmark,
+        run_baseline_benchmark,
         run_magnitude_benchmark,
         tuned_llama_bench_command,
     )
@@ -275,7 +275,7 @@ def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
     assert "-ctv" in tuned_cmd and "f16" in tuned_cmd
     assert "-lzm" in tuned_cmd and "auto" in tuned_cmd
 
-    # 1. Successful JSON competitor subprocess
+    # 1. Successful JSON baseline subprocess
     fake_rows = [
         {"n_prompt": 512, "n_gen": 0, "n_depth": 0, "avg_ts": 42.5, "samples_ns": [12_047_058_823]},
         {"n_prompt": 0, "n_gen": 128, "n_depth": 0, "avg_ts": 6.4, "samples_ns": [20_000_000_000]},
@@ -283,7 +283,7 @@ def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
     ]
     ok_script = tmp_path / "ok_bench.py"
     ok_script.write_text(f"import json; print(json.dumps({fake_rows!r}))", encoding="utf-8")
-    ok_res = run_competitor_benchmark("llama-tuned", [sys.executable, str(ok_script)])
+    ok_res = run_baseline_benchmark("llama-tuned", [sys.executable, str(ok_script)])
     assert ok_res["status"] == "ok"
     assert ok_res["cells"]["pp512_d0"]["median_tok_s"] == pytest.approx(42.5)
     assert ok_res["cells"]["tg128_d0"]["median_tok_s"] == pytest.approx(6.4)
@@ -296,7 +296,7 @@ def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
         "import sys; sys.stderr.write('ggml_cuda_op: CUDA error: out of memory\\n'); sys.exit(1)",
         encoding="utf-8",
     )
-    oom_res = run_competitor_benchmark("llama-baseline", [sys.executable, str(oom_script)])
+    oom_res = run_baseline_benchmark("llama-baseline", [sys.executable, str(oom_script)])
     assert oom_res["status"] == "oom"
     assert oom_res["returncode"] == 1
     assert "out of memory" in oom_res["stderr_excerpt"].lower()
@@ -307,12 +307,12 @@ def test_competitor_commands_and_transparent_oom_refusal_envelope_handling(
         "import sys; sys.stderr.write('refused: model cannot fit in 4 GiB VRAM budget\\n'); sys.exit(2)",
         encoding="utf-8",
     )
-    refuse_res = run_competitor_benchmark("llama-baseline", [sys.executable, str(refuse_script)])
+    refuse_res = run_baseline_benchmark("llama-baseline", [sys.executable, str(refuse_script)])
     assert refuse_res["status"] == "refused"
     assert refuse_res["returncode"] == 2
 
     # 4. Envelope breach (RSS > max_rss_bytes) is recorded transparently
-    breach_res = run_competitor_benchmark(
+    breach_res = run_baseline_benchmark(
         "llama-baseline",
         [sys.executable, str(ok_script)],
         max_rss_bytes=1024,  # 1 KiB threshold forces envelope breach on real python process
@@ -413,7 +413,7 @@ def test_telemetry_aggregation_and_parity_gated_report() -> None:
             tier3_parity=tier3_ok,
             qwen4_ssd_cells={"warm_tg128_d0": agg},
             ablations={},
-            competitors={},
+            baselines={},
         )
 
     report = build_benchmark_report(
@@ -430,7 +430,7 @@ def test_telemetry_aggregation_and_parity_gated_report() -> None:
             "lfu_prefetch_on": {"warm_tg128_d0": agg},
             "lru_prefetch_off": {"warm_tg128_d0": agg},
         },
-        competitors={
+        baselines={
             "llama-baseline": {"status": "oom", "peak_vram_mib": 4094.0, "peak_rss_mib": 1200.0, "cells": {}},
             "llama-tuned": {
                 "status": "ok",
@@ -504,7 +504,7 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
         assert main(bad) == 2
     _ = capsys.readouterr()
 
-    # If Tier 2 parity gate fails, timed benchmarks & competitors MUST NOT run.
+    # If Tier 2 parity gate fails, timed benchmarks & baselines MUST NOT run.
     import qwen4_ssd.benchmark as bench_mod
 
     timed_called = False
@@ -526,7 +526,7 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
     monkeypatch.setattr(bench_mod, "_run_tier2_worker", fail_tier2)
     monkeypatch.setattr(bench_mod, "_run_tier3_suite", should_not_run)
     monkeypatch.setattr(bench_mod, "_run_qwen4_timed_suite", should_not_run)
-    monkeypatch.setattr(bench_mod, "run_competitor_benchmark", should_not_run)
+    monkeypatch.setattr(bench_mod, "run_baseline_benchmark", should_not_run)
 
     rc = main(
         [
@@ -917,10 +917,11 @@ print(json.dumps([
     assert "cold_tg128_d0" in report["qwen4_ssd"]["cells"]
     assert "warm_tg128_d0" in report["qwen4_ssd"]["cells"]
     assert "warm_tg128_d4096" in report["qwen4_ssd"]["cells"]
+    assert "cold_tg128_d4096" in report["qwen4_ssd"]["cells"]
     assert "pp512_d0" in report["qwen4_ssd"]["cells"]
-    assert report["competitors"]["llama-baseline"]["status"] == "oom"
-    assert report["competitors"]["llama-tuned"]["status"] == "ok"
-    assert report["competitors"]["magnitude"]["status"] == "not_installed"
+    assert report["baselines"]["llama-baseline"]["status"] == "oom"
+    assert report["baselines"]["llama-tuned"]["status"] == "ok"
+    assert report["baselines"]["magnitude"]["status"] == "not_installed"
 
 
 def test_verified_stat_token_and_receipt_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

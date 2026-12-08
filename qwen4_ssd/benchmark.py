@@ -1282,7 +1282,7 @@ def _classify_failure_status(combined_text: str, returncode: int) -> str:
     return "error" if returncode != 0 else "ok"
 
 
-def run_competitor_benchmark(
+def run_baseline_benchmark(
     name: str,
     command: Sequence[str],
     *,
@@ -1292,7 +1292,7 @@ def run_competitor_benchmark(
     max_rss_bytes: int = MEMORY_ENVELOPE_RAM_BYTES,
     monitor_gpu: bool = False,
 ) -> dict[str, Any]:
-    """Run a baseline competitor in an isolated subprocess, capturing OOM/refusal/envelope breaches safely."""
+    """Run a baseline baseline in an isolated subprocess, capturing OOM/refusal/envelope breaches safely."""
     cmd_list = list(command)
     t0 = time.monotonic()
     try:
@@ -1405,9 +1405,9 @@ def run_competitor_benchmark(
         try:
             cells = parse_llama_bench_json(stdout_text)
             if not cells:
-                parse_error = "Competitor returned exit 0 with empty benchmark rows."
+                parse_error = "Baseline returned exit 0 with empty benchmark rows."
         except (ValueError, json.JSONDecodeError) as exc:
-            parse_error = f"Failed parsing competitor JSON output: {exc}"
+            parse_error = f"Failed parsing baseline JSON output: {exc}"
 
     if breach_reason is not None:
         status = "envelope_breach"
@@ -1482,7 +1482,7 @@ def run_llama_bench_cells(
             cmd[cmd.index(flag) + 1] = str(value)
         _log_stage(f"running {name} cell {cell_id}...")
         _drop_page_cache(Path(cmd[cmd.index("-m") + 1]))
-        run = run_competitor_benchmark(name, cmd, env=env, monitor_gpu=True, timeout_s=timeout_s)
+        run = run_baseline_benchmark(name, cmd, env=env, monitor_gpu=True, timeout_s=timeout_s)
         _log_stage(f"{name} cell {cell_id}: {run['status']} in {run['elapsed_seconds']}s")
         runs[cell_id] = run
         if run["status"] in ("oom", "refused", "error"):
@@ -1512,7 +1512,7 @@ def run_magnitude_benchmark(
     max_vram_bytes: int = MEMORY_ENVELOPE_VRAM_BYTES,
     max_rss_bytes: int = MEMORY_ENVELOPE_RAM_BYTES,
 ) -> dict[str, Any]:
-    """Run optional ``magnitude`` competitor if installed, otherwise record ``not_installed``."""
+    """Run optional ``magnitude`` baseline if installed, otherwise record ``not_installed``."""
     binary = detect_magnitude_binary()
     if binary is None:
         return {
@@ -1531,7 +1531,7 @@ def run_magnitude_benchmark(
             "stderr_excerpt": "magnitude binary not found on PATH.",
             "cells": {},
         }
-    return run_competitor_benchmark(
+    return run_baseline_benchmark(
         "magnitude",
         [str(binary), "bench", "-m", str(model_path), "-r", str(repetitions), "--json"],
         max_vram_bytes=max_vram_bytes,
@@ -1643,11 +1643,12 @@ def aggregate_telemetry_samples(
 
 def _compute_comparisons(
     qwen4_cells: Mapping[str, Mapping[str, Any]],
-    competitors: Mapping[str, Mapping[str, Any]],
+    baselines: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, float | None]:
     comparisons: dict[str, float | None] = {}
     cell_pairs = (
         ("cold_tg128_d0", "tg128_d0"),
+        ("cold_tg128_d4096", "tg128_d4096"),
         ("warm_tg128_d0", "tg128_d0"),
         ("warm_tg128_d4096", "tg128_d4096"),
         ("pp512_d0", "pp512_d0"),
@@ -1659,7 +1660,7 @@ def _compute_comparisons(
             ("llama-tuned", "llama_tuned"),
             ("magnitude", "magnitude"),
         ):
-            comp = competitors.get(comp_key, {})
+            comp = baselines.get(comp_key, {})
             cell_ok = comp.get("cell_status", {}).get(comp_cell, comp.get("status")) == "ok"
             if cell_ok and comp.get("within_envelope", True):
                 c_rate = comp.get("cells", {}).get(comp_cell, {}).get("median_tok_s")
@@ -1677,14 +1678,14 @@ def build_benchmark_report(
     tier3_parity: Mapping[str, Any],
     qwen4_ssd_cells: Mapping[str, Mapping[str, Any]] | None = None,
     ablations: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
-    competitors: Mapping[str, Mapping[str, Any]] | None = None,
+    baselines: Mapping[str, Mapping[str, Any]] | None = None,
     parity_only: bool = False,
 ) -> dict[str, Any]:
     """Assemble a Parity-gated JSON-serializable benchmark report."""
     enforce_parity_gates(tier2_parity, tier3_parity)
     cells_dict = dict(qwen4_ssd_cells or {})
     ablation_dict = {k: dict(v) for k, v in (ablations or {}).items()}
-    comp_dict = {k: dict(v) for k, v in (competitors or {}).items()}
+    comp_dict = {k: dict(v) for k, v in (baselines or {}).items()}
     return {
         "schema_version": 1,
         "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
@@ -1693,7 +1694,7 @@ def build_benchmark_report(
             "max_vram_bytes": MEMORY_ENVELOPE_VRAM_BYTES,
             "max_rss_bytes": MEMORY_ENVELOPE_RAM_BYTES,
         },
-        # Every engine and competitor process runs inside this cgroup, so they share this host-memory cap.
+        # Every engine and baseline process runs inside this cgroup, so they share this host-memory cap.
         "cgroup_memory_max_bytes": cgroup_memory_max_bytes(),
         "model": dict(model_info),
         "parity": {
@@ -1704,7 +1705,7 @@ def build_benchmark_report(
             "cells": cells_dict,
             "ablations": ablation_dict,
         },
-        "competitors": comp_dict,
+        "baselines": comp_dict,
         "comparisons": _compute_comparisons(cells_dict, comp_dict),
     }
 
@@ -1714,7 +1715,7 @@ def _fmt_opt(val: Any, fmt: str = ".4f") -> str:
 
 
 def format_benchmark_report(report: Mapping[str, Any]) -> str:
-    """Format Parity gate results, ``qwen4-ssd`` telemetry, ablations, and competitor rows."""
+    """Format Parity gate results, ``qwen4-ssd`` telemetry, ablations, and baseline rows."""
     t2 = report["parity"]["tier2"]
     t3 = report["parity"]["tier3"]
     t2m = t2.get("metrics", {})
@@ -1829,10 +1830,10 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
                     f"prefetch {row['prefetch_hit_rate'] * 100:.1f}% | NVMe {row['nvme_gb_s']:.3f} GB/s"
                 )
 
-    competitors = report.get("competitors", {})
-    if competitors:
-        lines.extend(["", "Competitors:"])
-        for cname, cdata in competitors.items():
+    baselines = report.get("baselines", {})
+    if baselines:
+        lines.extend(["", "Baselines:"])
+        for cname, cdata in baselines.items():
             status = str(cdata.get("status", "unknown"))
             if status == "ok":
                 cell_str = ", ".join(
@@ -3278,6 +3279,17 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
             engine.reset()
             sample = _measure_sample(tg_len, lambda: [engine.decode_step(t) for t in tg_tokens])
             results["cold_tg128_d0"] = aggregate_telemetry_samples([sample])
+            if args.include_depth_cells and depth_len + tg_len <= args.max_context:
+                # Reach the depth, then empty the expert pools so the timed tokens start cold there too.
+                engine.reset()
+                engine.prefill(depth_tokens, chunk_size=prefill_chunk, return_last_only=True)
+                _sync_cuda()
+                snap = _snapshot_state_cpu(engine.state)
+                if engine.residency is not None:
+                    engine.residency.clear_cache()
+                _reset_sequence_preserving_cache(engine, snap)
+                sample = _measure_sample(tg_len, lambda: [engine.decode_step(t) for t in tg_tokens])
+                results["cold_tg128_d4096"] = aggregate_telemetry_samples([sample])
         else:
             # Warm cache before timed repetitions without resetting residency pools.
             engine.reset()
@@ -3902,7 +3914,7 @@ def _run_qwen4_timed_suite(
             )
         return json.loads(out_json.read_text(encoding="utf-8"))
 
-    cold = _invoke("cold", mode="cold", policy="lfu", prefetch=True, include_depth=False)
+    cold = _invoke("cold", mode="cold", policy="lfu", prefetch=True, include_depth=True)
     warm_primary = _invoke("lfu-prefetch-on", mode="warm", policy="lfu", prefetch=True, include_depth=True)
     cells = {**cold, **warm_primary}
 
@@ -3929,7 +3941,7 @@ def run_benchmark(
     no_verify: bool = False,
     sha256: str | None = None,
     device: str | None = None,
-    run_competitors: bool = True,
+    run_baselines: bool = True,
 ) -> dict[str, Any]:
     """Run Parity-gated local Tier 2/Tier 3 checks and (unless ``parity_only``) cold/warm benchmarks."""
     if reps < 1:
@@ -4077,20 +4089,20 @@ def run_benchmark(
                     sha256=sha256,
                     verified_receipt=verified_receipt,
                 )
-                competitors: dict[str, Any] = {}
-                if run_competitors:
+                baselines: dict[str, Any] = {}
+                if run_baselines:
                     llama_env = llama_subprocess_env(llama_paths.bin_dir)
                     llama_bench_bin = compile_llama_bench(llama_paths)
                     for comp_name, build_command in (
                         ("llama-baseline", baseline_llama_bench_command),
                         ("llama-tuned", tuned_llama_bench_command),
                     ):
-                        competitors[comp_name] = run_llama_bench_cells(
+                        baselines[comp_name] = run_llama_bench_cells(
                             comp_name,
                             build_command(llama_bench_bin, resolved_model, repetitions=reps),
                             env=llama_env,
                         )
-                    competitors["magnitude"] = run_magnitude_benchmark(resolved_model, repetitions=reps)
+                    baselines["magnitude"] = run_magnitude_benchmark(resolved_model, repetitions=reps)
 
                 report = build_benchmark_report(
                     model_info=model_info,
@@ -4098,7 +4110,7 @@ def run_benchmark(
                     tier3_parity=tier3_parity,
                     qwen4_ssd_cells=qwen4_cells,
                     ablations=ablations,
-                    competitors=competitors,
+                    baselines=baselines,
                     parity_only=False,
                 )
 

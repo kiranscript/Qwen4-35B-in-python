@@ -368,6 +368,7 @@ class _ScriptedEngine:
         self.scripted_tokens = list(scripted_tokens)
         self.vocab_size = vocab_size
         self.prefill_calls: list[list[int]] = []
+        self.prefill_last_only: list[bool] = []
         self.decode_calls: list[int] = []
         self._cursor = 0
 
@@ -383,13 +384,14 @@ class _ScriptedEngine:
         logits[target_id] = 100.0
         return logits
 
-    def prefill(self, token_ids: Sequence[int] | torch.Tensor) -> torch.Tensor:
+    def prefill(self, token_ids: Sequence[int] | torch.Tensor, *, return_last_only: bool = False) -> torch.Tensor:
         ids = [int(t) for t in token_ids]
         self.prefill_calls.append(ids)
+        self.prefill_last_only.append(return_last_only)
         self.state.seq_len += len(ids)
         first_tok = self.scripted_tokens[self._cursor]
         self._cursor += 1
-        out = torch.full((len(ids), self.vocab_size), -100.0, dtype=torch.float32)
+        out = torch.full((1 if return_last_only else len(ids), self.vocab_size), -100.0, dtype=torch.float32)
         out[-1] = self._logits_for(first_tok)
         return out
 
@@ -1055,3 +1057,16 @@ def test_cli_interactive_chat_preserves_state_and_handles_reset_exit_eof(tmp_pat
     assert proc.returncode == 0, proc.stderr
     assert "tok/s" in proc.stderr
     assert len(proc.stdout.splitlines()) >= 3
+
+
+def test_generate_stream_asks_prefill_for_the_last_logits_only(tmp_path: Path) -> None:
+    """One logits row per prompt token is ~1 MiB each: a long prompt would break the Memory envelope."""
+    gguf_path = tmp_path / "last_only_tok.gguf"
+    tokens, _ = _write_tokenizer_gguf(gguf_path)
+    tok = load_tokenizer_from_gguf(gguf_path)
+    eot_id = tokens.index("<|endoftext|>")
+    engine = _ScriptedEngine([eot_id], vocab_size=len(tokens))
+
+    generate_stream(engine, tok, [tokens.index("<|im_start|>")] * 3, max_tokens=1)
+
+    assert engine.prefill_last_only == [True]

@@ -253,7 +253,7 @@ def _format_bench_table(report: dict[str, Any]) -> str:
 class InferenceEngine(Protocol):
     """Minimal inference seam implemented by ``Engine``."""
 
-    def prefill(self, token_ids: Sequence[int] | torch.Tensor) -> torch.Tensor: ...
+    def prefill(self, token_ids: Sequence[int] | torch.Tensor, *, return_last_only: bool = False) -> torch.Tensor: ...
 
     def decode_step(self, token_id: int | torch.Tensor) -> torch.Tensor: ...
 
@@ -311,7 +311,7 @@ def generate_stream(
             on_text(chunk)
 
     t0 = time.perf_counter()
-    logits = engine.prefill(prompt_ids)[-1]
+    logits = engine.prefill(prompt_ids, return_last_only=True)[-1]
     generator = torch.Generator(device=logits.device).manual_seed(seed) if temperature > 0.0 else None
 
     stop_reason: Literal["eos", "length", "max_seq_len"] = "length"
@@ -661,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target compute device (default: cuda if available else cpu).",
     )
     bench.add_argument(
-        "--no-competitors",
+        "--no-baselines",
         action="store_true",
         help="Skip llama-bench and magnitude baseline comparisons.",
     )
@@ -729,7 +729,7 @@ def _run_benchmark(
             no_verify=args.no_verify,
             sha256=args.sha256,
             device=args.device,
-            run_competitors=not args.no_competitors,
+            run_baselines=not args.no_baselines,
         )
     except (ParityGateError, OSError, RuntimeError, ValueError) as exc:
         stderr.write(f"qwen4-ssd benchmark error: {exc}\n")
