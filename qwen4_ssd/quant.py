@@ -431,7 +431,7 @@ def dequantize_q4_0_rows(
     table: np.ndarray | torch.Tensor,
     row_ids: np.ndarray | torch.Tensor | Sequence[int] | None = None,
     *,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Fast vectorized CPU row-gather + ``Q4_0`` dequantization for ``token_embd`` and ``PLE table`` slices."""
     if isinstance(table, np.ndarray):
@@ -522,7 +522,7 @@ def ref_moe(
     tokens = x.reshape(-1, x.shape[-1])
     ids = expert_ids.reshape(tokens.size(0), expert_ids.shape[-1])
     weights = route_weights.reshape_as(ids).float()
-    out = torch.zeros_like(tokens, dtype=torch.float32)
+    out = torch.zeros_like(tokens, dtype=torch.float64)
     for expert_id, (gate, up, down) in enumerate(experts):
         rows, routes = torch.where(ids == expert_id)
         if rows.numel():
@@ -530,5 +530,5 @@ def ref_moe(
             g = ref_quant_linear(batch, gate, out_dtype=torch.float32)
             u = ref_quant_linear(batch, up, out_dtype=torch.float32)
             y = ref_quant_linear(F.silu(g) * u, down, out_dtype=torch.float32)
-            out.index_add_(0, rows, weights[rows, routes, None] * y)
-    return out.reshape_as(x)
+            out.index_add_(0, rows, (weights[rows, routes, None] * y).double())
+    return out.float().reshape_as(x)

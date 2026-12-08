@@ -95,6 +95,19 @@ def compute_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def _matching_verified_stat_token(
+    path: Path,
+    *,
+    verify: bool,
+    expected_digest: str,
+    verified_stat_token: tuple[int, int, int, int, str] | None,
+) -> bool:
+    if not verify or verified_stat_token is None:
+        return False
+    st = path.stat()
+    return verified_stat_token == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, expected_digest.lower())
+
+
 def resolve_gguf_path(
     source: str | Path | PinnedGGUFManifest | None = None,
     *,
@@ -103,6 +116,7 @@ def resolve_gguf_path(
     revision: str | None = None,
     verify: bool = True,
     cache_dir: str | Path | None = None,
+    _verified_stat_token: tuple[int, int, int, int, str] | None = None,
 ) -> Path:
     """Resolve a local or HF-downloaded GGUF path and strictly enforce size/SHA-256 verification."""
     active_manifest = manifest
@@ -153,8 +167,17 @@ def resolve_gguf_path(
                 f"Pinned GGUF size mismatch for {path.name}: "
                 f"expected {active_manifest.size_bytes} bytes, got {actual_size} bytes."
             )
-        actual_sha = compute_sha256(path)
         expected_manifest_sha = active_manifest.sha256.lower()
+        actual_sha = (
+            expected_manifest_sha
+            if _matching_verified_stat_token(
+                path,
+                verify=verify,
+                expected_digest=expected_manifest_sha,
+                verified_stat_token=_verified_stat_token,
+            )
+            else compute_sha256(path)
+        )
         if actual_sha != expected_manifest_sha:
             raise ValueError(
                 f"Pinned GGUF SHA-256 mismatch for {path.name}: "
@@ -171,8 +194,18 @@ def resolve_gguf_path(
     if expected_sha256 is not None:
         if not verify:
             raise ValueError("Cannot skip SHA-256 verification when expected_sha256 is provided.")
-        actual_sha = compute_sha256(path)
-        if actual_sha != expected_sha256.lower():
+        expected_digest = expected_sha256.lower()
+        actual_sha = (
+            expected_digest
+            if _matching_verified_stat_token(
+                path,
+                verify=verify,
+                expected_digest=expected_digest,
+                verified_stat_token=_verified_stat_token,
+            )
+            else compute_sha256(path)
+        )
+        if actual_sha != expected_digest:
             raise ValueError(
                 f"GGUF SHA-256 mismatch for {path.name}: expected {expected_sha256.lower()}, got {actual_sha}."
             )
@@ -1067,7 +1100,7 @@ def load_gguf(
     source: str | Path | PinnedGGUFManifest | None = None,
     *,
     device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.float32,
     kv_dtype: torch.dtype | None = None,
     max_seq_len: int | None = None,
     vram_budget_bytes: int | None = None,
@@ -1080,6 +1113,7 @@ def load_gguf(
     revision: str | None = None,
     verify: bool = True,
     cache_dir: str | Path | None = None,
+    _verified_stat_token: tuple[int, int, int, int, str] | None = None,
 ) -> Qwen4Model:
     """Load an unmodified quantized ``qwen4exp`` GGUF directly with zero mmap and O_DIRECT streaming."""
     if dtype not in {torch.bfloat16, torch.float16, torch.float32}:
@@ -1093,6 +1127,7 @@ def load_gguf(
         revision=revision,
         verify=verify,
         cache_dir=cache_dir,
+        _verified_stat_token=_verified_stat_token,
     )
     header = parse_gguf_header(path)
     config, block_count = _parse_gguf_config(header)
