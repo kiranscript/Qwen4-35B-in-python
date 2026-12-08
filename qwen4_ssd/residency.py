@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
 DEFAULT_RAM_RESERVE_BYTES = int(1.2 * 1024**3)
+HOST_RAM_ENVELOPE_BYTES = 6 * 1024**3
 _VALID_CACHE_POLICIES = frozenset({"lfu", "lru"})
 
 ExpertKey = tuple[int, int]
@@ -72,6 +73,45 @@ def available_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
 def total_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
     """Return Linux ``MemTotal`` bytes from ``/proc/meminfo``."""
     return _read_meminfo_bytes(proc_meminfo)[1]
+
+
+def cgroup_memory_max_bytes(
+    proc_cgroup: Path = Path("/proc/self/cgroup"), cgroup_root: Path = Path("/sys/fs/cgroup")
+) -> int | None:
+    """Return the tightest cgroup v2 ``memory.max`` that applies to this process, or ``None``."""
+    try:
+        lines = proc_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    relative = next((line[3:].strip("/") for line in lines if line.startswith("0::")), None)
+    if relative is None:
+        return None
+    node = cgroup_root / relative
+    limits: list[int] = []
+    while node != cgroup_root and node != node.parent:
+        try:
+            raw = (node / "memory.max").read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = "max"
+        if raw != "max":
+            limits.append(int(raw))
+        node = node.parent
+    return min(limits) if limits else None
+
+
+def default_ram_tier_budget_bytes(
+    *, available_bytes: int, total_bytes: int, cgroup_max_bytes: int | None, overhead_bytes: int
+) -> int:
+    """Return the automatic RAM tier size in bytes.
+
+    At most a quarter of the smallest of host RAM, the 6 GiB Memory envelope and the cgroup limit,
+    and never more than what is available after ``overhead_bytes`` (reserve plus bounce buffers).
+    """
+    budget = max(0, available_bytes - overhead_bytes)
+    if total_bytes > 0:
+        ceiling = min(x for x in (total_bytes, HOST_RAM_ENVELOPE_BYTES, cgroup_max_bytes) if x is not None)
+        budget = min(budget, ceiling // 4)
+    return budget
 
 
 def _validate_cache_mb(name: str, val: float | None) -> None:
@@ -232,12 +272,15 @@ class ResidencyManager:
         if ram_cache_mb is not None:
             self.ram_slots = min(total_experts, int(ram_cache_mb * 1024 * 1024) // slot_bytes)
         else:
-            avail_ram = available_host_ram_bytes() if ram_budget_bytes is None else ram_budget_bytes
-            usable_ram = max(0, avail_ram - ram_reserve_bytes - bounce_bytes)
             if ram_budget_bytes is None:
-                total_ram = total_host_ram_bytes()
-                if total_ram > 0:
-                    usable_ram = min(usable_ram, total_ram // 4)
+                usable_ram = default_ram_tier_budget_bytes(
+                    available_bytes=available_host_ram_bytes(),
+                    total_bytes=total_host_ram_bytes(),
+                    cgroup_max_bytes=cgroup_memory_max_bytes(),
+                    overhead_bytes=ram_reserve_bytes + bounce_bytes,
+                )
+            else:
+                usable_ram = max(0, ram_budget_bytes - ram_reserve_bytes - bounce_bytes)
             self.ram_slots = min(total_experts, usable_ram // slot_bytes)
 
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()

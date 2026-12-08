@@ -1131,3 +1131,34 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
         expected = ref_moe(x, ref_l0, ids.cuda(), weights.cuda()).to(x.dtype)
         torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
         mgr.close()
+
+
+@pytest.mark.parametrize(
+    ("host_gib", "cgroup_max", "expected_budget_bytes"),
+    [
+        (64, None, 6 * 1024**3 // 4),  # a big host still sizes the RAM tier for the 6 GiB envelope
+        (64, 3 * 1024**3, 3 * 1024**3 // 4),  # a tighter cgroup limit wins
+        (4, None, 4 * 1024**3 // 4),  # a small host uses its own size
+    ],
+)
+def test_default_ram_tier_is_sized_inside_the_memory_envelope_and_cgroup_limit(
+    host_gib: int, cgroup_max: int | None, expected_budget_bytes: int
+) -> None:
+    from qwen4_ssd.residency import default_ram_tier_budget_bytes
+
+    budget = default_ram_tier_budget_bytes(
+        available_bytes=host_gib * 1024**3,
+        total_bytes=host_gib * 1024**3,
+        cgroup_max_bytes=cgroup_max,
+        overhead_bytes=0,
+    )
+    assert budget == expected_budget_bytes
+
+
+def test_default_ram_tier_leaves_the_reserve_free() -> None:
+    from qwen4_ssd.residency import default_ram_tier_budget_bytes
+
+    gib = 1024**3
+    args = {"total_bytes": 8 * gib, "cgroup_max_bytes": None, "overhead_bytes": 2 * gib}
+    assert default_ram_tier_budget_bytes(available_bytes=gib, **args) == 0
+    assert default_ram_tier_budget_bytes(available_bytes=5 * gib // 2, **args) == gib // 2

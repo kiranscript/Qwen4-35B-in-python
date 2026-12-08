@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from .loader import PINNED_Q4_0_GGUF, resolve_gguf_path
+from .residency import cgroup_memory_max_bytes
 
 if TYPE_CHECKING:
     from .engine import Engine, EngineStats
@@ -1448,30 +1449,6 @@ def _drop_page_cache(path: Path) -> None:
         return
     with path.open("rb") as handle:
         os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-
-
-def cgroup_memory_max_bytes(
-    proc_cgroup: Path = Path("/proc/self/cgroup"), cgroup_root: Path = Path("/sys/fs/cgroup")
-) -> int | None:
-    """Return the tightest cgroup v2 ``memory.max`` that applies to this process, or ``None``."""
-    try:
-        lines = proc_cgroup.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    relative = next((line[3:].strip("/") for line in lines if line.startswith("0::")), None)
-    if relative is None:
-        return None
-    node = cgroup_root / relative
-    limits: list[int] = []
-    while node != cgroup_root and node != node.parent:
-        try:
-            raw = (node / "memory.max").read_text(encoding="utf-8").strip()
-        except OSError:
-            raw = "max"
-        if raw != "max":
-            limits.append(int(raw))
-        node = node.parent
-    return min(limits) if limits else None
 
 
 def ac_power_online(power_root: Path = Path("/sys/class/power_supply")) -> bool | None:
