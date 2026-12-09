@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import time
 from collections.abc import Callable, Sequence
@@ -364,9 +365,10 @@ class ResidencyManager:
                 scores *= factor
             self._increment = 1.0
 
-    def _touch(self, key: ExpertKey) -> float:
+    def _touch(self, key: ExpertKey, *, uses: int = 1) -> float:
+        """Count ``uses`` tokens routed to ``key``; every token of a prompt chunk counts, so prompts teach the cache."""
         index = key[0] * self._experts_per_layer + key[1]
-        self._score[index] += self._increment
+        self._score[index] += uses * self._increment
         return float(self._score[index])
 
     def _score_of(self, key: ExpertKey) -> float:
@@ -663,43 +665,60 @@ class ResidencyManager:
     def _compute_prefill_batches(
         self,
         x: torch.Tensor,
-        batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        pool: torch.Tensor,
+        slots: Sequence[int],
+        counts: Sequence[int],
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
         down_quant_type: QuantType,
         *,
+        top_k: int,
         head_offset: int,
-        out_dtype: torch.dtype = torch.float64,
-    ) -> torch.Tensor:
-        from .kernels import ExpertBatch, triton_moe_prefill
+        out: torch.Tensor,
+    ) -> None:
+        """Add to ``out`` what the experts in rows ``slots`` of ``pool`` give the routes grouped under them."""
+        from .kernels import triton_moe_prefill
 
-        return triton_moe_prefill(
-            x,
-            [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
-            self.layout,
-            down_quant_type,
-            head_offset=head_offset,
-            out_dtype=out_dtype,
-        )
+        no_slots = pool[:0]
+        triton_moe_prefill(
+            x, pool, no_slots, slots, counts, route_ids, route_weights, self.layout, down_quant_type,
+            top_k=top_k, head_offset=head_offset, out=out,
+        )  # fmt: skip
 
     @staticmethod
     def _group_active_experts(
         top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-    ) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
-        top_k = int(top_k_index.shape[1])
+    ) -> tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor]:
+        """Group a chunk's routes by expert: ``(expert, first route, route count)`` for each expert used, in expert
+        order, then the route IDs (``token * top_k + k``) and weights, sorted to match."""
         flat_eids = top_k_index.reshape(-1)
-        flat_weights = top_k_weights.reshape(-1)
         order = torch.argsort(flat_eids, stable=True)
-        sorted_eids = flat_eids[order]
-        sorted_tokens = order // top_k
-        sorted_weights = flat_weights[order]
-        unique_eids, counts = torch.unique_consecutive(sorted_eids, return_counts=True)
-        eids_list = [int(e) for e in unique_eids.tolist()]
-        counts_list = [int(c) for c in counts.tolist()]
-        grouped: list[tuple[int, torch.Tensor, torch.Tensor]] = []
-        off = 0
-        for eid, cnt in zip(eids_list, counts_list, strict=True):
-            grouped.append((eid, sorted_tokens[off : off + cnt], sorted_weights[off : off + cnt]))
-            off += cnt
-        return grouped
+        unique_eids, counts = torch.unique_consecutive(flat_eids[order], return_counts=True)
+        counts_list = counts.tolist()
+        starts = [0, *itertools.accumulate(counts_list)][:-1]
+        spans = list(zip(unique_eids.tolist(), starts, counts_list, strict=True))
+        return spans, order.int(), top_k_weights.reshape(-1)[order]
+
+    def _run_spans(
+        self,
+        x: torch.Tensor,
+        pool: torch.Tensor,
+        spans: Sequence[tuple[int, int, int]],
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        down_quant_type: QuantType,
+        *,
+        top_k: int,
+        head_offset: int,
+        out: torch.Tensor,
+    ) -> None:
+        """One batched launch for the experts in ``spans`` as ``(pool row, first route, route count)``."""
+        ranges = [slice(start, start + count) for _, start, count in spans]
+        self._compute_prefill_batches(
+            x, pool, [row for row, _, _ in spans], [count for _, _, count in spans],
+            torch.cat([route_ids[r] for r in ranges]), torch.cat([route_weights[r] for r in ranges]), down_quant_type,
+            top_k=top_k, head_offset=head_offset, out=out,
+        )  # fmt: skip
 
     def _admit_streamed(self, key: ExpertKey, staged: torch.Tensor, host_copy: torch.Tensor | None) -> None:
         """After a prefill chunk ran ``key`` from the Staging buffer: cache it in the VRAM bank or the RAM tier."""
@@ -743,17 +762,19 @@ class ResidencyManager:
             self._demand_copy_done.synchronize()
             self._demand_copy_recorded = False
 
-        vram_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        stream_items: list[tuple[ExpertKey, torch.Tensor, torch.Tensor]] = []
+        top_k = int(top_k_index.shape[1])
+        spans, route_ids, route_weights = self._group_active_experts(top_k_index, top_k_weights)
+        vram_spans: list[tuple[int, int, int]] = []
+        stream_items: list[tuple[ExpertKey, int, int]] = []
         ram_source: dict[ExpertKey, int] = {}
-        for eid, rows, weights in self._group_active_experts(top_k_index, top_k_weights):
+        for eid, start, count in spans:
             key = (layer_idx, eid)
-            score = self._touch(key)
+            score = self._touch(key, uses=count)
             if key in self._vram.slot_of:
                 slot = self._vram.slot_of[key]
                 self.vram_hits += 1
                 self._vram.score[slot] = score
-                vram_batches.append((self.vram_bank[slot], rows, weights))
+                vram_spans.append((slot, start, count))
                 continue
             if key in self._ram.slot_of:
                 ram_source[key] = self._ram.slot_of[key]
@@ -761,7 +782,7 @@ class ResidencyManager:
                 self._count_ram_use(key)
             else:
                 self.nvme_misses += 1
-            stream_items.append((key, rows, weights))
+            stream_items.append((key, start, count))
 
         half = max(1, self.staging_slots // 2)
         num_bufs = 2 if self.staging_slots >= 2 else 1
@@ -782,12 +803,12 @@ class ResidencyManager:
 
         next_io = submit_chunk_io(0) if chunks else None
 
-        if vram_batches:
-            out_acc = self._compute_prefill_batches(
-                hidden_states, vram_batches, down_quant_type, head_offset=head, out_dtype=torch.float64
-            )
-        else:
-            out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
+        out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
+        if vram_spans:
+            self._run_spans(
+                hidden_states, self.vram_bank, vram_spans, route_ids, route_weights, down_quant_type,
+                top_k=top_k, head_offset=head, out=out_acc,
+            )  # fmt: skip
 
         if not chunks:
             return out_acc.to(hidden_states.dtype)
@@ -807,12 +828,12 @@ class ResidencyManager:
 
             base_slot = buf_idx * half
             chunk_sources: list[tuple[int, torch.Tensor]] = []
-            eval_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-            for idx, (key, rows, weights) in enumerate(chunk):
+            staged_spans: list[tuple[int, int, int]] = []
+            for idx, (key, start, count) in enumerate(chunk):
                 s_idx = base_slot + idx
                 src = self.ram_tier[ram_source[key]] if key in ram_source else host_rows[key]
                 chunk_sources.append((s_idx, src))
-                eval_batches.append((self.staging[s_idx], rows, weights))
+                staged_spans.append((s_idx, start, count))
 
             if self._is_cuda:
                 assert self._copy_stream is not None and compute_stream is not None
@@ -828,11 +849,10 @@ class ResidencyManager:
                 for s_idx, cpu_src in chunk_sources:
                     self.staging[s_idx].copy_(cpu_src)
 
-            out_acc.add_(
-                self._compute_prefill_batches(
-                    hidden_states, eval_batches, down_quant_type, head_offset=head, out_dtype=torch.float64
-                )
-            )
+            self._run_spans(
+                hidden_states, self.staging, staged_spans, route_ids, route_weights, down_quant_type,
+                top_k=top_k, head_offset=head, out=out_acc,
+            )  # fmt: skip
 
             for (key, _, _), (s_idx, _) in zip(chunk, chunk_sources, strict=True):
                 self._admit_streamed(key, self.staging[s_idx], host_rows.get(key))

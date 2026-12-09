@@ -380,6 +380,23 @@ def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, de
         assert st2.nvme_bytes_read < st1.nvme_bytes_read
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_prefill_counts_each_expert_by_the_tokens_that_used_it(tmp_path: Path, device: str) -> None:
+    cfg = _make_tiny_residency_config(num_layers=1, num_experts=4, top_k=2)
+    offsets, _ = _build_expert_file(tmp_path / f"counts_{device}.bin", cfg, seed=5)
+    x = torch.randn((5, cfg.hidden_size), generator=torch.Generator().manual_seed(1)).to(device)
+    # Expert 3 serves five tokens, expert 2 serves four, expert 1 serves one: the VRAM bank has room for one.
+    top_k_index = torch.tensor([[1, 3], [3, 2], [3, 2], [3, 2], [3, 2]], device=device)
+    top_k_weights = torch.full(top_k_index.shape, 0.5, device=device)
+    with open_block_reader(tmp_path / f"counts_{device}.bin") as reader:
+        mgr = ResidencyManager(
+            cfg, offsets, reader, device=device, vram_cache_mb=0.15, ram_cache_mb=2.0, prefetch=False
+        )
+        assert mgr.vram_slots == 1
+        mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
+        assert set(mgr.vram_resident) == {(0, 3)}
+
+
 def _make_tiny_residency_config(
     *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 256
 ) -> Qwen4Config:
@@ -693,15 +710,17 @@ def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6
 @pytest.mark.parametrize(
     "cache_caps_mb", [(0.06, 0.06), (0.0, 0.06), (1.0, 1.0)], ids=["tiny_evict", "zero_vram", "full"]
 )
+@pytest.mark.parametrize("chunk_size", [4, 19], ids=["chunks_of_4", "one_chunk"])
 def test_tier3_conveyor_prefill_parity_and_reset(
     tmp_path: Path,
     device: str,
     cache_caps_mb: tuple[float, float],
+    chunk_size: int,
 ) -> None:
     gguf_path = tmp_path / f"tier3_conveyor_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=6060, num_experts=10, top_k=4)
 
-    # Prompt length 19 (non-divisible by chunk_size=4), crosses indexer_budget=8 and PLE EOS boundaries.
+    # Prompt length 19 (non-divisible by chunk_size=chunk_size), crosses indexer_budget=8 and PLE EOS boundaries.
     gen = torch.Generator(device="cpu").manual_seed(909)
     prompt = torch.randint(3, cfg.vocab_size, (19,), generator=gen).tolist()
     prompt[4] = 2
@@ -730,7 +749,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         assert fast_engine.residency is not None
         # Uncached token-by-token eager reference
         ref_pre = torch.stack([ref_engine.decode_step(tok) for tok in prompt], dim=0)
-        fast_pre = fast_engine.prefill(prompt, chunk_size=4)
+        fast_pre = fast_engine.prefill(prompt, chunk_size=chunk_size)
 
         ref_logits = [ref_pre]
         fast_logits = [fast_pre]
@@ -755,7 +774,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
 
         # return_last_only=True matches prefill(...) [-1:] and subsequent decode_step outputs + reset determinism
         fast_engine.reset()
-        fast_last = fast_engine.prefill(prompt, chunk_size=4, return_last_only=True)
+        fast_last = fast_engine.prefill(prompt, chunk_size=chunk_size, return_last_only=True)
         assert fast_last.shape == (1, cfg.vocab_size)
         torch.testing.assert_close(fast_last, fast_pre[-1:], rtol=0, atol=1e-2)
         assert int(fast_last[0].argmax().item()) == int(ref_pre[-1].argmax().item())
@@ -771,7 +790,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         assert fast_engine.stats().prefill_tokens == 0
         assert fast_engine.stats().vram_hits == 0
         assert fast_engine.stats().nvme_misses == 0
-        replay_pre = fast_engine.prefill(prompt, chunk_size=4)
+        replay_pre = fast_engine.prefill(prompt, chunk_size=chunk_size)
         assert torch.equal(replay_pre.argmax(dim=-1), ref_pre.argmax(dim=-1))
         assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 3e-2
 
