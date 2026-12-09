@@ -864,6 +864,34 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
         mgr.close()
 
 
+def test_nvme_reads_land_in_slots_in_the_disk_layout_at_the_layers_head_offset(tmp_path: Path) -> None:
+    from qwen4_ssd import Engine, load_gguf
+
+    gguf_path = tmp_path / "disk_layout.gguf"
+    _build_tiny_tier3_gguf(gguf_path, seed=777, num_experts=6, top_k=2)
+    raw = gguf_path.read_bytes()
+
+    with (
+        load_gguf(gguf_path, device="cpu", dtype=torch.bfloat16, max_seq_len=64, verify=False) as model,
+        Engine(model, max_seq_len=64, kv_dtype=torch.bfloat16, residency=True, prefetch=False) as engine,
+    ):
+        mgr = engine.residency
+        assert mgr is not None
+        heads = {layer: model.expert_head_offsets[layer] for layer in model.expert_head_offsets}
+        assert mgr.head_offsets == heads
+        assert len(set(heads.values())) > 1 and any(heads.values()), "the Tiny GGUF must exercise head offsets"
+
+        for layer, head in heads.items():
+            keys = [(layer, 0), (layer, 5)]
+            slots = mgr._read_experts(keys)
+            for key in keys:
+                loc = model.expert_offsets[key]
+                gate, up, down = mgr.layout.matrices(slots[key], head, loc.down_quant_type)
+                assert bytes(gate.numpy()) == raw[loc.gate_offset : loc.gate_offset + loc.gate_bytes]
+                assert bytes(up.numpy()) == raw[loc.up_offset : loc.up_offset + loc.up_bytes]
+                assert bytes(down.numpy()) == raw[loc.down_offset : loc.down_offset + loc.down_bytes]
+
+
 def test_meminfo_q4_0_layout_load_gguf_residency_flag_and_warm_reset(tmp_path: Path) -> None:
     from qwen4_ssd import Engine, load_gguf
     from qwen4_ssd.residency import ResidencyManager, available_host_ram_bytes

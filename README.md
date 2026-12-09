@@ -33,7 +33,7 @@ See [Benchmarks](#benchmarks) for the full comparison and how it was measured.
 | GPU | NVIDIA with 4 GB of memory and a current driver |
 | RAM | 6 GB |
 | Storage | NVMe SSD with about 40 GB free, on a filesystem that supports `O_DIRECT`, such as ext4 |
-| Software | [uv](https://docs.astral.sh/uv/), and optionally `gcc` for faster disk reads |
+| Software | [uv](https://docs.astral.sh/uv/) and `gcc` (it builds the small io_uring reader on first use; Debian/Ubuntu: `sudo apt install gcc`) |
 
 On WSL2, keep the model on the Linux filesystem rather than under `/mnt/c`. On a laptop, use mains power: the
 reference machine ran at about half speed on battery.
