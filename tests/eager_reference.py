@@ -1,20 +1,28 @@
 """The eager PyTorch reference: the oracle for the Tier 1 and Tier 3 Parity gates (ADR-0008).
 
-The package only ships the Triton kernels. This module re-implements every kernel-backed step in plain PyTorch
-(CPU-style dequantization, a Python DeltaNet scan, per-expert SwiGLU) and swaps it into a loaded model or a
-``ResidencyManager`` with :func:`eager`. ``eager(model)`` also makes the residency manager the model's engine
-creates later eager, so tests only need to call it once, right after ``load_gguf``.
+The package only ships the Triton kernels and decodes through recorded CUDA graphs. This module re-implements every
+kernel-backed step in plain PyTorch (CPU-style dequantization, a Python DeltaNet scan, per-expert SwiGLU) and swaps it
+into a loaded model or a ``ResidencyManager`` with :func:`eager`. ``eager(model)`` also makes the residency manager
+the model's engine creates later eager, and makes that engine decode eagerly, one token through the same code that
+processes prompts, so tests only need to call it once, right after ``load_gguf``.
+
+Decoding eagerly is also what stands in for ``Engine.decode_step`` wherever there is nothing to record: on CPU, or on a
+model with no residency manager.
 """
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from qwen4_ssd.engine import Engine
+from qwen4_ssd.kernels import triton_moe_decode
 from qwen4_ssd.model import GatedDeltaNet, MoEBlock, MoEExperts, QuantLinear
 from qwen4_ssd.quant import QuantTensor, QuantType, dequantize_weight
 from qwen4_ssd.residency import ResidencyManager
@@ -170,8 +178,41 @@ def _compute_prefill_batches(
 
 
 def _eager_residency(mgr: ResidencyManager) -> None:
-    mgr._compute_slots = partial(_compute_slots, mgr)  # type: ignore[method-assign]
+    mgr._eager_reference = True  # type: ignore[attr-defined]
     mgr._compute_prefill_batches = partial(_compute_prefill_batches, mgr)  # type: ignore[method-assign]
+
+
+def execute_decode(
+    mgr: ResidencyManager,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    down_quant_type: QuantType,
+) -> torch.Tensor:
+    """One token's routed experts for one layer, run the way a decode graph does, but eagerly.
+
+    Slots come from ``resolve_decode``, the sum is computed at once (the Triton kernel, or the oracle on CPU or for an
+    ``eager`` manager), and ``admit_decode`` applies the cache admissions. Returns shape ``(1, hidden_size)``.
+    """
+    x_1d = hidden_states[0]
+    slots = mgr.resolve_decode(layer_idx, [int(e) for e in top_k_index[0].tolist()])
+    weights = [float(w) for w in top_k_weights[0].tolist()]
+    if mgr._is_cuda and not getattr(mgr, "_eager_reference", False):
+        out = triton_moe_decode(
+            x_1d,
+            mgr.vram_bank,
+            mgr.staging,
+            torch.tensor(slots, dtype=torch.int32, device=mgr.device),
+            torch.tensor(weights, dtype=torch.float32, device=mgr.device),
+            mgr.layout,
+            down_quant_type,
+            out_dtype=torch.float64,
+        )
+    else:
+        out = _compute_slots(mgr, x_1d, slots, weights, down_quant_type)
+    mgr.admit_decode()
+    return out.to(hidden_states.dtype).unsqueeze(0)
 
 
 def _eager_quant_linear(linear: QuantLinear) -> None:
@@ -203,6 +244,8 @@ def eager[T: (torch.nn.Module, ResidencyManager)](target: T) -> T:
     if isinstance(target, ResidencyManager):
         _eager_residency(target)
         return target
+    install_decode_oracle()
+    target._eager_reference = True  # type: ignore[assignment]
     for module in target.modules():
         if isinstance(module, QuantLinear):
             _eager_quant_linear(module)
@@ -215,12 +258,69 @@ def eager[T: (torch.nn.Module, ResidencyManager)](target: T) -> T:
     return target
 
 
+def eager_decode_step(engine: Engine, token_id: int | torch.Tensor) -> torch.Tensor:
+    """``Engine.decode_step`` without recorded graphs: one token through the code that processes prompts."""
+    tok = engine._validate_single_token(token_id)
+    state, config = engine.state, engine.config
+    if state.seq_len + 1 > state.max_seq_len:
+        raise ValueError(f"Decode at seq_len={state.seq_len} exceeds max_seq_len={state.max_seq_len}.")
+    t0 = time.perf_counter()
+    ple_embeddings: dict[int, torch.Tensor] | None = None
+    next_history: np.ndarray | None = None
+    if config.has_ple:
+        assert state.ple_token_history is not None
+        prev_history = state.ple_token_history.numpy()
+        ple_embeddings = {
+            layer_idx: table.lookup_decode(tok, prev_history).to(device=engine.device, dtype=engine.dtype)
+            for layer_idx, table in engine.model.ple_tables.items()
+        }
+        ctx_len = config.ple_context_len
+        if ctx_len > 1:
+            next_history = np.concatenate((prev_history[1:], [tok])).astype(np.int64)
+        elif ctx_len == 1:
+            next_history = np.array([tok], dtype=np.int64)
+        else:
+            next_history = prev_history
+
+    ids = torch.tensor([tok], dtype=torch.long, device=engine.device)
+    with torch.inference_mode():
+        logits = engine.model(ids, state, ple_embeddings=ple_embeddings, residency=engine.residency)[0]
+    if next_history is not None and state.ple_token_history is not None:
+        state.ple_token_history.copy_(torch.from_numpy(np.ascontiguousarray(next_history)))
+    engine._stats.decode_seconds += time.perf_counter() - t0
+    engine._stats.decode_tokens += 1
+    return logits
+
+
+def install_decode_oracle(monkeypatch: pytest.MonkeyPatch | None = None) -> None:
+    """Make ``Engine.decode_step`` decode eagerly wherever it cannot replay graphs or was asked not to.
+
+    Graphs run on a CUDA device with a residency manager, for a model not marked by :func:`eager`. Anything else
+    decodes through :func:`eager_decode_step`.
+    """
+    graph_decode_step = Engine.decode_step
+    if getattr(graph_decode_step, "is_decode_oracle", False):
+        return
+
+    def decode_step(self: Engine, token_id: int | torch.Tensor) -> torch.Tensor:
+        replays_graphs = self.device.type == "cuda" and self.residency is not None
+        if replays_graphs and not getattr(self.model, "_eager_reference", False):
+            return graph_decode_step(self, token_id)
+        return eager_decode_step(self, token_id)
+
+    decode_step.is_decode_oracle = True  # type: ignore[attr-defined]
+    decode_step.graph_decode_step = graph_decode_step  # type: ignore[attr-defined]
+    if monkeypatch is None:
+        Engine.decode_step = decode_step  # type: ignore[method-assign]
+    else:
+        monkeypatch.setattr(Engine, "decode_step", decode_step)
+
+
 def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let CPU tests run: the package only has CUDA kernels, so on CPU tensors the oracle stands in for them."""
     quant_forward = QuantLinear.forward
     kernel_scan = GatedDeltaNet._scan
     kernel_linear = MoEExperts._linear
-    kernel_slots = ResidencyManager._compute_slots
     kernel_batches = ResidencyManager._compute_prefill_batches
 
     def forward(self: QuantLinear, x: torch.Tensor) -> torch.Tensor:
@@ -232,9 +332,6 @@ def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     def linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         return kernel_linear(x, w, out_dtype=out_dtype) if x.is_cuda else ref_quant_linear(x, w, out_dtype=out_dtype)
 
-    def slots(self: ResidencyManager, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return kernel_slots(self, *args, **kwargs) if self._is_cuda else _compute_slots(self, *args, **kwargs)
-
     def batches(self: ResidencyManager, *args: Any, **kwargs: Any) -> torch.Tensor:
         return (
             kernel_batches(self, *args, **kwargs) if self._is_cuda else _compute_prefill_batches(self, *args, **kwargs)
@@ -243,5 +340,5 @@ def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(QuantLinear, "forward", forward)
     monkeypatch.setattr(GatedDeltaNet, "_scan", staticmethod(scan))
     monkeypatch.setattr(MoEExperts, "_linear", staticmethod(linear))
-    monkeypatch.setattr(ResidencyManager, "_compute_slots", slots)
     monkeypatch.setattr(ResidencyManager, "_compute_prefill_batches", batches)
+    install_decode_oracle(monkeypatch)
