@@ -880,6 +880,7 @@ def _prefill_sum_routes_kernel(
 
 
 PREFILL_BLOCK_M = 16
+PREFILL_BLOCK_N = 64
 
 
 def triton_moe_prefill(
@@ -940,14 +941,14 @@ def triton_moe_prefill(
         route_of = torch.full((x.shape[0] * top_k,), -1, dtype=torch.int32, device=x.device)
         route_of[route_ids.long()] = torch.arange(routes, dtype=torch.int32, device=x.device)
         strides = (len(bank), bank.stride(0), staging.stride(0))
-        _prefill_gate_up_kernel[(triton.cdiv(i, 32), len(tiles))](
+        _prefill_gate_up_kernel[(triton.cdiv(i, PREFILL_BLOCK_N), len(tiles))](
             x, bank, staging, tile_table, route_ids, hidden, *strides, x.stride(0), head_offset,
-            h, i, layout.up_offset, top_k, PREFILL_BLOCK_M, 32,
+            h, i, layout.up_offset, top_k, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
         )  # fmt: skip
-        _prefill_down_kernel[(triton.cdiv(h, 32), len(tiles))](
+        _prefill_down_kernel[(triton.cdiv(h, PREFILL_BLOCK_N), len(tiles))](
             hidden, bank, staging, tile_table, weights, routed, *strides, head_offset,
             h, i, layout.down_offset, layout.down_row_bytes(down_quant_type),
-            down_quant_type == QuantType.Q4_1, PREFILL_BLOCK_M, 32,
+            down_quant_type == QuantType.Q4_1, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
         )  # fmt: skip
         _prefill_sum_routes_kernel[(x.shape[0], triton.cdiv(h, 256))](routed, route_of, result, h, top_k, 256)
     return result if out is not None else result.to(out_dtype)
