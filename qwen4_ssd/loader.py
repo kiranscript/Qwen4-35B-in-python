@@ -1087,11 +1087,19 @@ def _load_deltanet_tensor(
     raise ValueError(f"Unsupported DeltaNet GGUF tensor blk.{layer_idx}.{suffix!r}.")
 
 
+EXPERT_PAGE_BYTES = 4096
+
+
 def _build_layer_expert_offsets(
     layer_idx: int,
     config: Qwen4Config,
     layer_exps: dict[str, GGUFTensorInfo],
-) -> list[ExpertOffset]:
+) -> tuple[list[ExpertOffset], int]:
+    """Return the layer's per-expert file offsets and its head offset (file offset modulo 4 KiB).
+
+    Zero-copy O_DIRECT reads need every Routed expert matrix to be a whole number of 4 KiB pages, so that
+    every expert in the layer (and its gate, up and down matrices) starts at the same offset within a page.
+    """
     expected_keys = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
     missing = [k for k in expected_keys if k not in layer_exps]
     if missing:
@@ -1121,7 +1129,25 @@ def _build_layer_expert_offsets(
     gate_bytes = gate_info.n_bytes // config.num_experts
     up_bytes = up_info.n_bytes // config.num_experts
     down_bytes = down_info.n_bytes // config.num_experts
-    return [
+    for matrix, info, per_expert in (
+        ("gate", gate_info, gate_bytes),
+        ("up", up_info, up_bytes),
+        ("down", down_info, down_bytes),
+    ):
+        if per_expert * config.num_experts != info.n_bytes or per_expert % EXPERT_PAGE_BYTES:
+            raise ValueError(
+                f"Layer {layer_idx} routed {matrix} matrices are {info.n_bytes / config.num_experts:g} bytes per "
+                f"expert, not a whole number of {EXPERT_PAGE_BYTES}-byte pages. Zero-copy reads need every "
+                f"routed expert matrix to be whole pages so that all experts in a layer share one head offset."
+            )
+    heads = [info.data_offset % EXPERT_PAGE_BYTES for info in (gate_info, up_info, down_info)]
+    head_offset = heads[0]
+    if len(set(heads)) != 1:
+        raise ValueError(
+            f"Layer {layer_idx} routed gate/up/down matrices do not share one head offset within a "
+            f"{EXPERT_PAGE_BYTES}-byte page: {heads[0]}, {heads[1]}, {heads[2]}."
+        )
+    offsets = [
         ExpertOffset(
             gate_offset=gate_info.data_offset + e * gate_bytes,
             gate_bytes=gate_bytes,
@@ -1135,6 +1161,7 @@ def _build_layer_expert_offsets(
         )
         for e in range(config.num_experts)
     ]
+    return offsets, head_offset
 
 
 _LAYER_DIRECT_MAP = {
@@ -1316,7 +1343,8 @@ def load_gguf(
 
         expert_scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
         for layer_idx in range(config.num_hidden_layers):
-            offsets = _build_layer_expert_offsets(layer_idx, config, routed_expert_infos[layer_idx])
+            offsets, head_offset = _build_layer_expert_offsets(layer_idx, config, routed_expert_infos[layer_idx])
+            model.expert_head_offsets[layer_idx] = head_offset
             for exp_id, loc in enumerate(offsets):
                 model.expert_offsets[(layer_idx, exp_id)] = loc
             cast(DecoderLayer, model.layers[layer_idx]).mlp.experts.set_streaming(

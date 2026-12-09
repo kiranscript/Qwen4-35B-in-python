@@ -568,7 +568,7 @@ def _build_tiny_generate_gguf(
         hc_lowrank=32,
         num_experts=4,
         num_experts_per_tok=2,
-        moe_intermediate_size=64,
+        moe_intermediate_size=256,  # whole 4 KiB pages per expert matrix
         shared_expert_intermediate_size=64,
         ple_layer_ids=(2,),
         ple_embed_dim=512,

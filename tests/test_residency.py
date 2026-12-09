@@ -371,7 +371,7 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
 
 
 def _build_tiny_tier3_gguf(
-    path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2, moe_intermediate_size: int = 64
+    path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2, moe_intermediate_size: int = 256
 ) -> Qwen4Config:
     cfg = _make_tiny_residency_config(
         num_layers=4, num_experts=num_experts, top_k=top_k, moe_intermediate_size=moe_intermediate_size
