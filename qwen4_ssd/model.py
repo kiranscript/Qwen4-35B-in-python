@@ -833,9 +833,10 @@ class SparseAttention(nn.Module):
 
         mask = self.indexer(hidden_states, cos, sin, state, past_len)
 
+        # Query groups sharing a KV head are folded into the row dimension, so batched matmuls read the KV cache
+        # in place instead of broadcasting a copy of it per query group.
         q_grouped = q.view(self.num_kv_heads, self.num_kv_groups, seq_len, self.head_dim)
-        k_exp_t = k_all.unsqueeze(1).transpose(-2, -1)
-        v_exp = v_all.unsqueeze(1)
+        k_t = k_all.transpose(-2, -1)
 
         max_attn_elems = 2 * 1024 * 1024
         q_chunk = (
@@ -853,15 +854,22 @@ class SparseAttention(nn.Module):
         in_grad = torch.is_grad_enabled()
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(q0 + q_chunk, seq_len)
-            attn_weights = torch.matmul(q_grouped[:, :, q0:q1, :], k_exp_t) * self.scaling
-            m_slice = ~mask[q0:q1].view(1, 1, q1 - q0, total_len)
+            tile_len = q1 - q0
+            q_rows = q_grouped[:, :, q0:q1, :].reshape(self.num_kv_heads, self.num_kv_groups * tile_len, self.head_dim)
+            attn_weights = torch.bmm(q_rows, k_t).view(self.num_kv_heads, self.num_kv_groups, tile_len, total_len)
+            attn_weights = attn_weights * self.scaling
+            m_slice = ~mask[q0:q1].view(1, 1, tile_len, total_len)
             if in_grad:
                 attn_weights = attn_weights.masked_fill(m_slice, float("-inf"))
             else:
                 attn_weights.masked_fill_(m_slice, float("-inf"))
             attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
             del attn_weights, m_slice
-            tile_out = torch.matmul(attn_probs, v_exp).reshape(self.num_heads, q1 - q0, self.head_dim).transpose(0, 1)
+            tile_out = (
+                torch.bmm(attn_probs.view(self.num_kv_heads, self.num_kv_groups * tile_len, total_len), v_all)
+                .reshape(self.num_heads, tile_len, self.head_dim)
+                .transpose(0, 1)
+            )
             del attn_probs
             if attn_out is not None:
                 attn_out[q0:q1].copy_(tile_out)
