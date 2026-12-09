@@ -385,3 +385,18 @@ def test_blocking_read_overtakes_queued_async_waves(tmp_path: Path, monkeypatch:
         assert reader.wait_async(background) == [payload[i * 4096 : (i + 1) * 4096] for i in range(6)]
 
     assert waves == [0, 40 * 4096, 2 * 4096, 4 * 4096]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned host memory needs CUDA")
+def test_pinned_aligned_buffer_pins_the_requested_size_not_the_next_power_of_two() -> None:
+    def rss_mib() -> float:
+        with open("/proc/self/status") as status:
+            return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 1024
+
+    torch.zeros(1, device="cuda")
+    before = rss_mib()
+    with AlignedBuffer(20 << 20, pin_memory=True) as buf:  # 20 MiB; PyTorch's allocator would pin 32 MiB
+        grown = rss_mib() - before
+        assert buf.as_tensor().is_pinned()
+        assert buf.address % 4096 == 0
+    assert grown == pytest.approx(20.0, abs=1.5)

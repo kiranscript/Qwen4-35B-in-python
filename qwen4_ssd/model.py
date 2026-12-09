@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import Qwen4Config
+from .pinned import host_empty
 from .quant import (
     QuantTensor,
     QuantType,
@@ -926,7 +927,7 @@ class MoEExperts(nn.Module):
         key = (slot, nbytes, pin)
         buf = self._scratch.get(key)
         if buf is None:
-            buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=pin)
+            buf = host_empty(nbytes, pin=pin)
             self._scratch[key] = buf
         return buf
 

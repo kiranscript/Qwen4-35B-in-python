@@ -95,10 +95,10 @@ class AlignedBuffer:
         if pin_memory:
             import torch
 
+            from .pinned import pinned_empty
+
             if torch.cuda.is_available():
-                raw = torch.empty(self.capacity + PAGE_SIZE, dtype=torch.uint8, pin_memory=True)
-                start = -raw.data_ptr() % PAGE_SIZE
-                self._view = memoryview(raw[start : start + size].numpy())
+                self._view = memoryview(pinned_empty(size).numpy())
                 return
 
         backing = mmap.mmap(-1, self.capacity)
