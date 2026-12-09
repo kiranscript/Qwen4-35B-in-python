@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -9,14 +10,14 @@ import pytest
 import torch
 
 from qwen4_ssd.config import Qwen4Config
-from qwen4_ssd.io import AsyncReadHandle, ReadRequest, ReadResult, open_block_reader
+from qwen4_ssd.io import open_block_reader
 from qwen4_ssd.model import ExpertOffset
 from qwen4_ssd.quant import QuantTensor, QuantType
 from tests.eager_reference import eager, execute_decode, ref_moe
 
 
 def _make_tiny_residency_config(
-    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 64
+    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 256
 ) -> Qwen4Config:
     return Qwen4Config(
         vocab_size=64,
@@ -45,6 +46,13 @@ def _make_tiny_residency_config(
         moe_intermediate_size=moe_intermediate_size,
         shared_expert_intermediate_size=64,
     )
+
+
+def _slot_bytes(cfg: Qwen4Config) -> int:
+    """An Expert slot sized for a Q4_1 down matrix: three regions, each its matrix's pages plus a page for the head."""
+    gate = cfg.moe_intermediate_size * (cfg.hidden_size // 32) * 18
+    down_q4_1 = cfg.hidden_size * (cfg.moe_intermediate_size // 32) * 20
+    return 2 * (gate + 4096) + down_q4_1 + 4096
 
 
 def _make_dummy_offsets(
@@ -82,7 +90,7 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
     weights_path = tmp_path / "experts.bin"
     weights_path.write_bytes(b"\x00" * (total_bytes + 4096))
 
-    with open_block_reader(weights_path, use_io_uring=False) as reader:
+    with open_block_reader(weights_path) as reader:
         # 1. Mixed Q4_0 + Q4_1 layout & explicit MB overrides (including 0)
         mgr_explicit = ResidencyManager(
             cfg,
@@ -93,7 +101,7 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
             ram_cache_mb=0.35,
             cache_policy="lfu",
         )
-        expected_slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+        expected_slot_bytes = _slot_bytes(cfg)
         assert mgr_explicit.layout.slot_bytes == expected_slot_bytes
         assert mgr_explicit.layout.down_max_quant_type == QuantType.Q4_1
         assert mgr_explicit.vram_slots == int(0.25 * 1024 * 1024) // expected_slot_bytes
@@ -251,10 +259,10 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
     ref_l0 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[0]]
     ref_l1 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[1]]
 
-    slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+    slot_bytes = _slot_bytes(cfg)
     two_slots_mb = (2 * slot_bytes + 1) / (1024 * 1024)
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         # 1. LFU-with-decay: cold 1-shot misses use staging without evicting hot VRAM residents
         mgr_lfu = ResidencyManager(
             cfg,
@@ -750,32 +758,20 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
         ) as fast_engine,
     ):
         reader = fast_model._block_readers[0]
-        async_sizes: list[int] = []
-        in_read_batch = False
-        orig_submit = reader.submit_async
-        orig_read_batch = reader.read_batch
+        submit_sizes: list[int] = []
+        orig_submit = reader.submit
 
-        def spy_read_batch(reqs: Sequence[ReadRequest]) -> list[ReadResult]:
-            nonlocal in_read_batch
-            in_read_batch = True
-            try:
-                return orig_read_batch(reqs)
-            finally:
-                in_read_batch = False
+        def spy_submit(reads: Sequence[tuple[int, int, int]]) -> int:
+            submit_sizes.append(len(reads))
+            return orig_submit(reads)
 
-        def spy_submit(reqs: Sequence[ReadRequest]) -> AsyncReadHandle:
-            if not in_read_batch:
-                async_sizes.append(len(reqs))
-            return orig_submit(reqs)
-
-        monkeypatch.setattr(reader, "read_batch", spy_read_batch)
-        monkeypatch.setattr(reader, "submit_async", spy_submit)
+        monkeypatch.setattr(reader, "submit", spy_submit)
 
         ref_pre = ref_engine.prefill(prompt)
         fast_pre = fast_engine.prefill(prompt)
         prefill_lookups = fast_engine.stats().total_expert_lookups
         assert prefill_lookups > 0
-        async_sizes.clear()
+        submit_sizes.clear()
 
         ref_logits_list = [ref_pre]
         fast_logits_list = [fast_pre]
@@ -796,9 +792,9 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
         all_fast = torch.cat(fast_logits_list, dim=0)
         assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 1e-2
 
-        assert async_sizes, "Expected Lookahead prefetch to issue submit_async calls"
-        assert all(1 <= sz <= 8 for sz in async_sizes), f"Expected QD <= 8 per submit_async, got {async_sizes}"
-        assert 1 <= reader.max_inflight_observed <= 8
+        # Experts are read zero-copy through submit: three matrices per expert, never more experts than landing slots.
+        assert submit_sizes, "Expected expert reads to be submitted to the ring"
+        assert all(n % 3 == 0 and 3 <= n <= 3 * fast_engine.residency.staging_slots for n in submit_sizes), submit_sizes
 
         st = fast_engine.stats()
         expected_decode_lookups = decode_steps * cfg.num_hidden_layers * cfg.num_experts_per_tok
@@ -823,7 +819,7 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
     exp_path = tmp_path / "prefetch_unit.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=7171)
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         mgr = ResidencyManager(
             cfg,
             offsets,
@@ -833,26 +829,27 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
             ram_cache_mb=0.0,
             prefetch=True,
         )
-        read_batch_calls: list[int] = []
-        orig_read_batch = reader.read_batch
+        submit_sizes: list[int] = []
+        orig_submit = reader.submit
 
-        def spy_read_batch(reqs: Sequence[ReadRequest]) -> list[ReadResult]:
-            read_batch_calls.append(len(reqs))
-            return orig_read_batch(reqs)
+        def spy_submit(reads: Sequence[tuple[int, int, int]]) -> int:
+            submit_sizes.append(len(reads))
+            return orig_submit(reads)
 
-        monkeypatch.setattr(reader, "read_batch", spy_read_batch)
+        monkeypatch.setattr(reader, "submit", spy_submit)
 
-        # Schedule lookahead for layer 1 experts [2, 4]
+        # Schedule lookahead for layer 1 experts [2, 4]: one submission of three matrices per expert
         pred_ids = torch.tensor([2, 4], dtype=torch.long)
         mgr.schedule_prefetch(1, pred_ids)
         assert mgr.prefetch_issued == 2
+        assert submit_sizes == [6]
 
-        # Executing layer 1 for [2, 4] consumes prefetched buffers with ZERO demand read_batch calls!
+        # Executing layer 1 for [2, 4] consumes prefetched slots with no further reads!
         x = torch.randn((1, cfg.hidden_size), dtype=torch.bfloat16)
         w = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
         actual_ids = torch.tensor([[2, 4]], dtype=torch.long)
         out = execute_decode(mgr, 1, x, actual_ids, w, QuantType.Q4_0)
-        assert read_batch_calls == []
+        assert submit_sizes == [6]
         assert mgr.prefetch_hits == 2
         assert mgr.nvme_misses == 2
         exp = ref_moe(x, ref_experts[1], actual_ids, w).to(x.dtype)
@@ -881,7 +878,7 @@ def test_meminfo_q4_0_layout_load_gguf_residency_flag_and_warm_reset(tmp_path: P
     q4_offsets, q4_bytes = _make_dummy_offsets(cfg, mixed_q4_1=False)
     exp_path = tmp_path / "q4_only.bin"
     exp_path.write_bytes(b"\x00" * (q4_bytes + 4096))
-    with open_block_reader(exp_path, use_io_uring=False) as reader:
+    with open_block_reader(exp_path) as reader:
         mgr_q4 = ResidencyManager(cfg, q4_offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=0)
         assert mgr_q4.layout.down_max_quant_type == QuantType.Q4_0
 
@@ -935,7 +932,7 @@ def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_overri
     exp_path = tmp_path / "ram_cap.bin"
     exp_path.write_bytes(b"\x00" * (total_bytes + 4096))
 
-    with open_block_reader(exp_path, use_io_uring=False) as reader:
+    with open_block_reader(exp_path) as reader:
         probe = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=0)
         slot_bytes = probe.layout.slot_bytes
         # Give MemAvailable plenty of headroom above reserve + bounce, while setting MemTotal so 25% == 3 slots.
@@ -987,7 +984,7 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
         )
         pre_w = torch.softmax(torch.randn((6, 4), generator=gen, dtype=torch.float32), dim=-1).to(dev)
 
-        with open_block_reader(exp_path, use_io_uring=False) as reader:
+        with open_block_reader(exp_path) as reader:
             # 1. Decode hit/miss partition invariance (all-miss vs hits={0,2} vs hits={1,3} vs reversed all-hit)
             mgr_cold = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=0.0, ram_cache_mb=0.0, prefetch=False
@@ -1072,11 +1069,11 @@ def test_lfu_ram_hit_stays_evictable_when_an_earlier_route_needs_a_ram_slot(tmp_
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
     exp_path = tmp_path / "ram_heap.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=4242)
-    slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+    slot_bytes = _slot_bytes(cfg)
     one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
     x = torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(1)) * 0.5
 
-    with open_block_reader(exp_path, use_io_uring=False) as reader:
+    with open_block_reader(exp_path) as reader:
         mgr = ResidencyManager(
             cfg, offsets, reader, device="cpu", vram_cache_mb=one_slot_mb, ram_cache_mb=one_slot_mb, prefetch=False
         )
@@ -1101,12 +1098,12 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
     exp_path = tmp_path / "ram_race.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=5151)
-    slot_bytes = 64 * (256 // 32) * 18 * 2 + 256 * (64 // 32) * 20
+    slot_bytes = _slot_bytes(cfg)
     one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
     x = (torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(2)) * 0.5).cuda()
     ref_l0 = [(g.to("cuda"), u.to("cuda"), d.to("cuda")) for g, u, d in ref_experts[0]]
 
-    with open_block_reader(exp_path, use_io_uring=False) as reader:
+    with open_block_reader(exp_path) as reader:
         # No VRAM bank and one LRU RAM slot: routing [1, 2] reads expert 1 from the slot that expert 2 then takes.
         mgr = ResidencyManager(
             cfg,
@@ -1179,6 +1176,7 @@ def test_engine_ram_tier_pins_the_requested_size_not_the_next_power_of_two(tmp_p
 
     def engine_rss_growth_mib(ram_cache_mb: float) -> float:
         with load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False) as model:
+            gc.collect()  # engines left over from earlier tests would otherwise be freed inside the window
             before = _rss_mib()
             with Engine(
                 model,

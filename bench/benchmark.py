@@ -3147,9 +3147,11 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
                 for eid in expert_ids:
                     slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
                     if slot_id is not None:
-                        # Flip quantized payload nibbles in an active slot (keeps FP16 scales finite).
-                        res_mgr.vram_bank[slot_id, 2:18] ^= 0x55
-                        res_mgr.vram_bank[slot_id, 20:36] ^= 0x55
+                        # Flip quantized payload nibbles in the first gate blocks of an active slot (keeps FP16
+                        # scales finite). The gate matrix starts head_offset bytes into the slot.
+                        head = res_mgr.head_offsets[layer_idx]
+                        res_mgr.vram_bank[slot_id, head + 2 : head + 18] ^= 0x55
+                        res_mgr.vram_bank[slot_id, head + 20 : head + 36] ^= 0x55
                         did_corrupt[0] = True
                         corrupted_slot_info = {
                             "layer_idx": int(layer_idx),

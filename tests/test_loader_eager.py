@@ -404,7 +404,7 @@ def test_ple_table_o_direct_sparse_streaming_matches_in_memory(
 
     ssd_table = PLETable.from_config(cfg, layer_idx=1, ple_layer_index=0)
     recorded: list[tuple[int, float]] = []
-    with open_block_reader(bin_path, use_io_uring=True) as reader:
+    with open_block_reader(bin_path) as reader:
         ssd_table.set_block_reader(
             reader,
             data_offset=prefix_pad,

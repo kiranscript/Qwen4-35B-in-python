@@ -74,7 +74,7 @@ def stub_kaggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_render_probe_inlines_shim_and_parses(kernel: ModuleType) -> None:
     text = kernel.render_probe(build_llama=True)
     ast.parse(text)
-    assert "q4_uring_read_batch" in text
+    assert "q4_ring_submit" in text
     assert "BUILD_LLAMA = True" in text
     assert "BUILD_LLAMA = False" in kernel.render_probe(build_llama=False)
 

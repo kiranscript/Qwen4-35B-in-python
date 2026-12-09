@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .quant import GPU_QUANT_TYPES, ExpertSlotLayout, QuantTensor, QuantType
+from .quant import GPU_QUANT_TYPES, PAGE_BYTES, ExpertSlotLayout, QuantTensor, QuantType
 
 
 @triton.jit
@@ -629,6 +629,7 @@ def _indexed_expert_matvec(
     bank_count: tl.tensor,
     bank_stride: tl.tensor,
     staging_stride: tl.tensor,
+    head: tl.tensor,
     HIDDEN: tl.constexpr,
     INTERMEDIATE: tl.constexpr,
     UP_OFFSET: tl.constexpr,
@@ -644,6 +645,7 @@ def _indexed_expert_matvec(
         base = bank + slot * bank_stride
     else:
         base = staging + (slot - bank_count) * staging_stride
+    base += head
 
     rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     if DOWN:
@@ -666,13 +668,17 @@ def triton_moe_decode(
     layout: ExpertSlotLayout,
     down_quant_type: QuantType,
     *,
+    head_offset: int = 0,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Return one token's float64-accumulated routed sum. Slot IDs address bank rows followed by staging rows.
 
-    Each pool is a 2D uint8 tensor with one packed Expert slot per row. Pass the
-    down format of the current layer. Either pool may have zero rows.
+    Each pool is a 2D uint8 tensor with one packed Expert slot per row. Pass the down format and the head offset
+    (the matrices' offset within their page on disk, see ``ExpertSlotLayout``) of the current layer. Either pool
+    may have zero rows.
     """
+    if not 0 <= head_offset < PAGE_BYTES:
+        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     h, i = layout.hidden_size, layout.intermediate_size
     down_row = layout.down_row_bytes(down_quant_type)
     if not x.is_cuda or x.shape != (h,) or not x.is_floating_point():
@@ -707,6 +713,7 @@ def triton_moe_decode(
             len(bank),
             bank.stride(0),
             staging.stride(0),
+            head_offset,
             h,
             i,
             layout.up_offset,
@@ -734,11 +741,16 @@ def triton_moe_prefill(
     layout: ExpertSlotLayout,
     down_quant_type: QuantType,
     *,
+    head_offset: int = 0,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Accumulate a routed sum in float64, consuming one resident or streamed expert batch at a time."""
+    """Accumulate a routed sum in float64, consuming one resident or streamed expert batch at a time.
+
+    ``head_offset`` is the layer's head offset: where, within its region of the slot, each matrix starts.
+    """
+    if not 0 <= head_offset < PAGE_BYTES:
+        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     h, i = layout.hidden_size, layout.intermediate_size
-    down_bytes = layout.down_bytes(down_quant_type)
     if not x.is_cuda or x.ndim != 2 or x.shape[1] != h or not x.is_floating_point():
         raise ValueError("Expected a floating-point CUDA matrix of tokens matching the layout's hidden size.")
     out = torch.zeros_like(x, dtype=torch.float64)
@@ -755,9 +767,10 @@ def triton_moe_prefill(
         if not rows.numel():
             continue
 
-        gate = QuantTensor.from_raw(slot[: layout.up_offset], layout.gate_quant_type, i, h)
-        up = QuantTensor.from_raw(slot[layout.up_offset : layout.down_offset], layout.up_quant_type, i, h)
-        down = QuantTensor.from_raw(slot[layout.down_offset : layout.down_offset + down_bytes], down_quant_type, h, i)
+        gate_raw, up_raw, down_raw = layout.matrices(slot, head_offset, down_quant_type)
+        gate = QuantTensor.from_raw(gate_raw, layout.gate_quant_type, i, h)
+        up = QuantTensor.from_raw(up_raw, layout.up_quant_type, i, h)
+        down = QuantTensor.from_raw(down_raw, down_quant_type, h, i)
         tokens = x.index_select(0, rows)
         g = triton_quant_linear(tokens, gate, out_dtype=torch.float32)
         u = triton_quant_linear(tokens, up, out_dtype=torch.float32)

@@ -24,7 +24,7 @@ from gguf import (
 )
 
 from .config import Qwen4Config
-from .io import BlockReader, open_block_reader
+from .io import BlockReader, compile_io_uring_shim, open_block_reader
 from .model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, GatedDeltaNet, QuantLinear, Qwen4Model
 from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0, quant_type_from_ggml
 from .residency import DEFAULT_VRAM_RESERVE_BYTES, _resolve_device
@@ -1175,7 +1175,6 @@ def load_gguf(
     max_seq_len: int | None = None,
     vram_budget_bytes: int | None = None,
     reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
-    use_io_uring: bool = True,
     residency: bool = True,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
@@ -1187,6 +1186,8 @@ def load_gguf(
     """Load an unmodified quantized ``qwen4exp`` GGUF directly with zero mmap and O_DIRECT streaming."""
     if dtype not in {torch.bfloat16, torch.float16, torch.float32}:
         raise ValueError(f"Unsupported target weight dtype: {dtype}.")
+    # Fail now, not after minutes of hashing a 32 GB file, if the io_uring reader cannot be built (no gcc).
+    compile_io_uring_shim()
 
     target_device = _resolve_device(device)
     path = resolve_gguf_path(
@@ -1232,7 +1233,7 @@ def load_gguf(
             loaded_params=loaded_params,
         )
 
-    reader: BlockReader = open_block_reader(path, use_io_uring=use_io_uring)
+    reader: BlockReader = open_block_reader(path)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
         model.attach_block_reader(reader)

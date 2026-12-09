@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from qwen4_ssd import Engine, Qwen4Config, Qwen4Model, load_gguf
-from qwen4_ssd.io import AsyncReadHandle, ReadRequest, ReadResult, open_block_reader
+from qwen4_ssd.io import ReadRequest, ReadResult, open_block_reader
 from qwen4_ssd.model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, PLETable
 from qwen4_ssd.quant import QuantTensor, QuantType
 from qwen4_ssd.residency import ResidencyManager
@@ -251,7 +251,7 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
         nonlocal bytes_read
         bytes_read += nbytes
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         # Default staging_slots >= 16 (double-buffered 8-expert halves on 35B)
         mgr_default = ResidencyManager(cfg, offsets, reader, device=device, vram_cache_mb=0.0, ram_cache_mb=0.0)
         assert mgr_default.staging_slots >= 16
@@ -262,8 +262,8 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             offsets,
             reader,
             device=device,
-            vram_cache_mb=0.5,
-            ram_cache_mb=0.5,
+            vram_cache_mb=2.0,
+            ram_cache_mb=2.0,
             cache_policy="lfu",
             prefetch=False,
             staging_slots=4,
@@ -271,23 +271,23 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
         )
         assert mgr.staging_slots == 4
 
-        async_batches: list[list[int]] = []
+        submitted: list[list[int]] = []
         sync_calls: list[int] = []
-        orig_submit = reader.submit_async
+        orig_submit = reader.submit
         orig_read_batch = reader.read_batch
 
         def spy_read_batch(reqs: Sequence[ReadRequest]) -> list[ReadResult]:
             sync_calls.append(len(reqs))
             return orig_read_batch(reqs)
 
-        def spy_submit(reqs: Sequence[ReadRequest]) -> AsyncReadHandle:
-            async_batches.append([req[0] for req in reqs])
-            return orig_submit(reqs)
+        def spy_submit(reads: Sequence[tuple[int, int, int]]) -> int:
+            submitted.append([read[0] for read in reads])
+            return orig_submit(reads)
 
         monkeypatch.setattr(reader, "read_batch", spy_read_batch)
-        monkeypatch.setattr(reader, "submit_async", spy_submit)
+        monkeypatch.setattr(reader, "submit", spy_submit)
 
-        # 1. Cold prefill: skips 5 idle experts, reads 5 unique experts once each in sorted order, QD <= 8
+        # 1. Cold prefill: skips 5 idle experts, reads 5 unique experts once each in sorted order, straight into slots
         out_cold = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_cold, expected_out, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (0, 0, 5)
@@ -296,22 +296,24 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             for eid in (1, 3, 5, 7, 8)
         )
         assert bytes_read == expected_cold_bytes
-        assert async_batches and all(1 <= len(b) <= 8 for b in async_batches)
-        assert 1 <= reader.max_inflight_observed <= 8
-        # Sorted expert_id order gives monotonically increasing file offsets across async requests.
-        flat_offsets = [off for batch in async_batches for off in batch]
+        # Three reads (gate, up, down) per expert, at most half the staging slots' experts per chunk.
+        assert submitted and all(len(b) % 3 == 0 and 3 <= len(b) <= 6 for b in submitted)
+        assert sum(len(b) for b in submitted) == 3 * 5
+        assert sync_calls == []  # experts never take the bounce-buffer path
+        # Sorted expert_id order gives monotonically increasing file offsets across submissions.
+        flat_offsets = [off for batch in submitted for off in batch]
         assert flat_offsets == sorted(flat_offsets)
 
         # 2. Warm prefill after reset(): 100% VRAM bank reuse, ZERO NVMe reads
         mgr.reset()
         bytes_read = 0
-        async_batches.clear()
+        submitted.clear()
         sync_calls.clear()
         out_warm = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_warm, expected_out, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (5, 0, 0)
         assert bytes_read == 0
-        assert async_batches == [] and sync_calls == []
+        assert submitted == [] and sync_calls == []
 
         # 3. RAM-tier reuse when VRAM=0: 1st prefill misses -> RAM tier, 2nd prefill hits RAM tier
         bytes_read = 0
@@ -321,7 +323,7 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             reader,
             device=device,
             vram_cache_mb=0.0,
-            ram_cache_mb=0.5,
+            ram_cache_mb=2.0,
             prefetch=False,
             staging_slots=4,
             stats_callback=record_bytes,
@@ -380,7 +382,7 @@ def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, de
 
 
 def _make_tiny_residency_config(
-    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 64
+    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 256
 ) -> Qwen4Config:
     return Qwen4Config(
         vocab_size=64,
@@ -793,7 +795,7 @@ def test_single_buffered_staging_slots_1_fallback(tmp_path: Path, device: str) -
     ref_l0 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[0]]
     expected = ref_moe(x, ref_l0, top_k_index, top_k_weights).to(x.dtype)
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         mgr = ResidencyManager(
             cfg,
             offsets,

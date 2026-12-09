@@ -273,19 +273,24 @@ def test_quant_tensor_expert_slot_layout_and_ref_linear() -> None:
     assert layout.up_bytes == 589824
     assert layout.down_bytes(QuantType.Q4_0) == 589824
     assert layout.down_bytes(QuantType.Q4_1) == 655360
-    assert layout.slot_bytes == 589824 + 589824 + 655360
+    # Each region is the matrix's bytes plus one page, so it fits wherever in a page the matrix starts on disk.
+    assert (layout.gate_offset, layout.up_offset, layout.down_offset) == (0, 580 * 1024, 1160 * 1024)
+    assert layout.slot_bytes == 1804 * 1024
+    assert layout.slot_bytes % 4096 == 0
 
     tiny_layout = ExpertSlotLayout(hidden_size=64, intermediate_size=32, down_max_quant_type=QuantType.Q4_1)
     gate_raw = torch.arange(tiny_layout.gate_bytes, dtype=torch.uint8) % 251
     up_raw = torch.arange(tiny_layout.up_bytes, dtype=torch.uint8) % 241
     down_q4_0 = torch.full((tiny_layout.down_bytes(QuantType.Q4_0),), 7, dtype=torch.uint8)
     slot = torch.full((tiny_layout.slot_bytes,), 255, dtype=torch.uint8)
-    pack_expert_slot(tiny_layout, gate_raw, up_raw, down_q4_0, QuantType.Q4_0, dst=slot)
-    assert torch.equal(slot[tiny_layout.gate_offset : tiny_layout.up_offset], gate_raw)
-    assert torch.equal(slot[tiny_layout.up_offset : tiny_layout.down_offset], up_raw)
-    down_end = tiny_layout.down_offset + tiny_layout.down_bytes(QuantType.Q4_0)
-    assert torch.equal(slot[tiny_layout.down_offset : down_end], down_q4_0)
-    assert torch.all(slot[down_end:] == 0)
+    for head in (0, 96, 4064):
+        pack_expert_slot(tiny_layout, gate_raw, up_raw, down_q4_0, QuantType.Q4_0, head_offset=head, dst=slot)
+        for region, raw in ((tiny_layout.gate_offset, gate_raw), (tiny_layout.up_offset, up_raw)):
+            assert torch.equal(slot[region + head : region + head + raw.numel()], raw)
+        down_start = tiny_layout.down_offset + head
+        assert torch.equal(slot[down_start : down_start + down_q4_0.numel()], down_q4_0)
+    with pytest.raises(ValueError, match="head_offset"):
+        pack_expert_slot(tiny_layout, gate_raw, up_raw, down_q4_0, QuantType.Q4_0, head_offset=4096, dst=slot)
 
     q4_only_layout = ExpertSlotLayout(hidden_size=64, intermediate_size=32, down_max_quant_type=QuantType.Q4_0)
     with pytest.raises(ValueError):
@@ -514,9 +519,13 @@ def test_ref_moe_weighs_experts_after_swiglu() -> None:
     torch.testing.assert_close(result, expected[:, None].expand_as(x), rtol=0, atol=1e-3)
 
 
+HEAD_OFFSETS = [0, 96, 4064]
+
+
 def _expert_pools(
     layout: ExpertSlotLayout,
     down_type: QuantType,
+    head_offset: int = 0,
 ) -> tuple[list[tuple[QuantTensor, QuantTensor, QuantTensor]], torch.Tensor, torch.Tensor]:
     bank = torch.empty((2, layout.slot_bytes), device="cuda", dtype=torch.uint8)
     staging = torch.empty_like(bank)
@@ -531,34 +540,36 @@ def _expert_pools(
         gate = matrix(QuantType.Q4_0, i, h, expert_id * 3)
         up = matrix(QuantType.Q4_0, i, h, expert_id * 3 + 1)
         down = matrix(down_type, h, i, expert_id * 3 + 2)
-        pack_expert_slot(layout, gate.data, up.data, down.data, down_type, dst=slot)
+        pack_expert_slot(layout, gate.data, up.data, down.data, down_type, head_offset=head_offset, dst=slot)
         experts.append((gate, up, down))
     return experts, bank, staging
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required for indexed MoE")
+@pytest.mark.parametrize("head_offset", HEAD_OFFSETS)
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
-def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType) -> None:
+def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType, head_offset: int) -> None:
     from qwen4_ssd.kernels import triton_moe_decode
     layout = ExpertSlotLayout(2048, 512)
-    experts, bank, staging = _expert_pools(layout, down_type)
+    experts, bank, staging = _expert_pools(layout, down_type, head_offset)
     gen = torch.Generator(device="cuda").manual_seed(4323)
     x = torch.randn(2048, device="cuda", dtype=torch.bfloat16, generator=gen)
     weights = torch.tensor([0.18, 0.51, 0.31], device="cuda")
     ids = torch.tensor([3, 0, 1], device="cuda")
     # Bank slots come first in the physical index space, followed by staging slots.
     slots = torch.tensor([1, 3, 0], device="cuda", dtype=torch.int32)
-    actual = triton_moe_decode(x, bank, staging, slots, weights, layout, down_type)
+    actual = triton_moe_decode(x, bank, staging, slots, weights, layout, down_type, head_offset=head_offset)
     expected = ref_moe(x, experts, ids, weights)
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-3)
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required for batched MoE")
+@pytest.mark.parametrize("head_offset", HEAD_OFFSETS)
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
-def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantType) -> None:
+def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantType, head_offset: int) -> None:
     from qwen4_ssd.kernels import ExpertBatch, triton_moe_prefill
     layout = ExpertSlotLayout(2048, 512)
-    experts, bank, staging = _expert_pools(layout, down_type)
+    experts, bank, staging = _expert_pools(layout, down_type, head_offset)
     gen = torch.Generator(device="cuda").manual_seed(4324)
     x = torch.randn((19, 2048), device="cuda", dtype=torch.bfloat16, generator=gen)
     weights = torch.rand((19, 2), device="cuda", generator=gen).softmax(dim=1)
@@ -568,7 +579,7 @@ def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantTy
     for idx, slot in enumerate((staging[1], bank[0], staging[0], bank[1])):
         rows, routes = torch.where(ids == idx)
         batches.append(ExpertBatch(slot, rows, weights[rows, routes]))
-    actual = triton_moe_prefill(x, iter(batches), layout, down_type)
+    actual = triton_moe_prefill(x, iter(batches), layout, down_type, head_offset=head_offset)
     torch.testing.assert_close(actual, ref_moe(x, experts, ids, weights), rtol=0, atol=1e-3)
 
 
