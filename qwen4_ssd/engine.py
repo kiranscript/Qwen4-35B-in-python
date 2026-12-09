@@ -14,7 +14,12 @@ import torch
 from .graphs import DecodeGraphs
 from .loader import VRAMBudget, check_vram_budget, resolve_max_seq_len
 from .model import Qwen4Model
-from .residency import DEFAULT_RAM_RESERVE_BYTES, DEFAULT_VRAM_RESERVE_BYTES, ResidencyManager
+from .residency import (
+    DEFAULT_DECAY_HALF_LIFE_TOKENS,
+    DEFAULT_RAM_RESERVE_BYTES,
+    DEFAULT_VRAM_RESERVE_BYTES,
+    ResidencyManager,
+)
 from .state import Qwen4State, state_vram_bytes
 
 
@@ -86,10 +91,11 @@ class Engine:
         residency: bool | ResidencyManager | None = None,
         vram_cache_mb: float | None = None,
         ram_cache_mb: float | None = None,
-        cache_policy: str = "lfu",
         prefetch: bool = True,
         ram_reserve_bytes: int = DEFAULT_RAM_RESERVE_BYTES,
         ram_budget_bytes: int | None = None,
+        spare_slots: int | None = None,
+        decay_half_life: float = DEFAULT_DECAY_HALF_LIFE_TOKENS,
     ) -> None:
         self.model = model.eval()
         self.config = model.config
@@ -118,10 +124,11 @@ class Engine:
             vram_reserve_bytes=reserve_bytes,
             vram_cache_mb=vram_cache_mb,
             ram_cache_mb=ram_cache_mb,
-            cache_policy=cache_policy,
             prefetch=prefetch,
             ram_reserve_bytes=ram_reserve_bytes,
             ram_budget_bytes=ram_budget_bytes,
+            spare_slots=spare_slots,
+            decay_half_life=decay_half_life,
         )
         self._stats = EngineStats()
         self._nvme_bytes_offset = model._nvme_bytes_read
@@ -138,10 +145,11 @@ class Engine:
         vram_reserve_bytes: int,
         vram_cache_mb: float | None,
         ram_cache_mb: float | None,
-        cache_policy: str,
         prefetch: bool,
         ram_reserve_bytes: int,
         ram_budget_bytes: int | None,
+        spare_slots: int | None,
+        decay_half_life: float,
     ) -> ResidencyManager | None:
         if isinstance(residency, ResidencyManager):
             if residency.stats_callback is None:
@@ -169,8 +177,9 @@ class Engine:
             device=self.device,
             vram_cache_mb=vram_cache_mb,
             ram_cache_mb=ram_cache_mb,
-            cache_policy=cache_policy,
             prefetch=prefetch,
+            spare_slots=spare_slots,
+            decay_half_life=decay_half_life,
             vram_reserve_bytes=vram_reserve_bytes,
             ram_reserve_bytes=ram_reserve_bytes,
             vram_budget_bytes=res_vram_budget,

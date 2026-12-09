@@ -429,8 +429,8 @@ def test_telemetry_aggregation_and_parity_gated_report() -> None:
             "pp512_d0": agg,
         },
         ablations={
-            "lfu_prefetch_on": {"warm_tg128_d0": agg},
-            "lru_prefetch_off": {"warm_tg128_d0": agg},
+            "prefetch_on": {"warm_tg128_d0": agg},
+            "prefetch_off": {"warm_tg128_d0": agg},
         },
         baselines={
             "llama-baseline": {"status": "oom", "peak_vram_mib": 4094.0, "peak_rss_mib": 1200.0, "cells": {}},
@@ -1516,8 +1516,6 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
                 "0.5",
                 "--ram-cache-mb",
                 "0.25",
-                "--cache-policy",
-                "lfu",
                 "--out-json",
                 str(clean_json),
                 "--device",
@@ -1547,8 +1545,6 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
             "0.5",
             "--ram-cache-mb",
             "0.25",
-            "--cache-policy",
-            "lfu",
             "--corrupt-cached-slot",
             "--out-json",
             str(corrupt_json),

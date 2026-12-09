@@ -539,12 +539,6 @@ def build_parser() -> argparse.ArgumentParser:
     generate.set_defaults(_max_context_explicit=False)
     generate.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
     generate.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
-    generate.add_argument(
-        "--cache-policy",
-        choices=("lfu", "lru"),
-        default="lfu",
-        help="Expert residency eviction policy (default: lfu).",
-    )
     generate.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
     generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
@@ -658,7 +652,6 @@ def _run_generate(
                 max_seq_len=max_seq_len,
                 vram_cache_mb=args.vram_cache_mb,
                 ram_cache_mb=args.ram_cache_mb,
-                cache_policy=args.cache_policy,
                 prefetch=not args.no_prefetch,
             ) as engine,
         ):

@@ -18,3 +18,7 @@ Headline benchmarks run on the exact same **Pinned GGUF** (`PLE table` active, *
 ## Amended by ADR-0007 (2026-12-09)
 
 The headline speed is now the **Headline benchmark** on real chat prompts; the benchmarks above stay in the full report. Free-running perplexity and KL divergence against `llama.cpp` are added as the published parity evidence.
+
+## Amended (#23)
+
+The `lfu`/`lru` axis of the Tier 3 variants is gone with the `--cache-policy` toggle (ADR-0005): the variants are `prefetch` on/off. Earlier results above were measured with both policies.

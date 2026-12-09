@@ -150,7 +150,7 @@ def _compute_slots(
 ) -> torch.Tensor:
     out = torch.zeros_like(x_1d, dtype=torch.float64)
     for slot_id, weight in zip(slots, weights, strict=True):
-        slot = mgr.vram_bank[slot_id] if slot_id < mgr.vram_slots else mgr.staging[slot_id - mgr.vram_slots]
+        slot = mgr.vram_bank[slot_id]
         y = _swiglu(x_1d, *_slot_weights(mgr, slot, down_quant_type, head_offset))
         out.add_((y * weight).double())
     return out.to(out_dtype)
@@ -199,7 +199,7 @@ def execute_decode(
         out = triton_moe_decode(
             x_1d,
             mgr.vram_bank,
-            mgr.staging,
+            mgr.vram_bank[:0],
             torch.tensor(slots, dtype=torch.int32, device=mgr.device),
             torch.tensor(weights, dtype=torch.float32, device=mgr.device),
             mgr.layout,
