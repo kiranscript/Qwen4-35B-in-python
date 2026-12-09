@@ -53,8 +53,8 @@ def _corrupt_every_resident_expert(engine: Engine) -> None:
     assert res is not None and res.vram_resident, "nothing is cached in the VRAM bank to corrupt"
     for (layer, _expert), slot in res.vram_resident.items():
         head = res.head_offsets[layer]
-        res.vram_bank[slot, head + 2 : head + 18] ^= 0x55
-        res.vram_bank[slot, head + 20 : head + 36] ^= 0x55
+        gate_rows = res.layout.gate_row_bytes * 8
+        res.vram_bank[slot, head : head + gate_rows].view(-1, 18)[:, 2:] ^= 0x55  # every block's values, not scales
 
 
 @pytest.mark.parametrize("device", DEVICES)
