@@ -1,0 +1,38 @@
+[
+  {
+    "name": "coding",
+    "turns": ["Write a Python function that merges two sorted lists, then explain in plain English how it works and when it is useful."]
+  },
+  {
+    "name": "story",
+    "turns": ["Tell me a short story about a lighthouse keeper who finds a message in a bottle."]
+  },
+  {
+    "name": "science_explanation",
+    "turns": ["Explain why the sky is blue and why sunsets are red, for a curious teenager."]
+  },
+  {
+    "name": "maths",
+    "turns": ["A train leaves at 9:40 and arrives at 13:05 after two stops of 7 minutes each. How long was it moving? Show the steps."]
+  },
+  {
+    "name": "non_english",
+    "turns": ["Explícame en español cómo funciona la fotosíntesis y por qué es importante para la vida en la Tierra."]
+  },
+  {
+    "name": "multi_turn_dialogue",
+    "turns": [
+      "I'm planning a weekend trip to Lisbon. What should I see?",
+      "Lisbon is wonderful. The Alfama district, Belém Tower and the Jerónimos Monastery are the classics, and a ride on tram 28 is a good way to see the hills. How many days do you have?",
+      "Just two days, and I don't like crowds. Can you suggest a plan?"
+    ]
+  },
+  {
+    "name": "summarise_paragraph",
+    "turns": ["Summarise the following paragraph in two sentences.\n\nThe Antikythera mechanism is an ancient Greek hand-powered orrery, described as the oldest known example of an analogue computer. It was used to predict astronomical positions and eclipses decades in advance, and to track the four-year cycle of athletic games similar to the Olympic Games. The artefact was recovered in 1901 from a shipwreck off the Greek island of Antikythera. Its surviving fragments contain at least thirty meshing bronze gears, and the device is thought to have been built in the second century BC. Nothing of comparable mechanical complexity is known from the following thousand years."]
+  },
+  {
+    "name": "reasoning_puzzle",
+    "turns": ["Three friends, Ana, Ben and Cleo, each own one pet: a cat, a dog or a parrot. Ana is allergic to fur. Ben's pet is not the dog. Cleo does not own the parrot. Who owns which pet? Explain your reasoning."]
+  }
+]
