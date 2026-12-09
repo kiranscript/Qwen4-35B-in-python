@@ -264,7 +264,6 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             device=device,
             vram_cache_mb=2.0,
             ram_cache_mb=2.0,
-            cache_policy="lfu",
             prefetch=False,
             staging_slots=4,
             stats_callback=record_bytes,
@@ -691,17 +690,15 @@ def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("cache_policy", ["lfu", "lru"])
 @pytest.mark.parametrize(
     "cache_caps_mb", [(0.06, 0.06), (0.0, 0.06), (1.0, 1.0)], ids=["tiny_evict", "zero_vram", "full"]
 )
 def test_tier3_conveyor_prefill_parity_and_reset(
     tmp_path: Path,
     device: str,
-    cache_policy: str,
     cache_caps_mb: tuple[float, float],
 ) -> None:
-    gguf_path = tmp_path / f"tier3_conveyor_{device}_{cache_policy}.gguf"
+    gguf_path = tmp_path / f"tier3_conveyor_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=6060, num_experts=10, top_k=4)
 
     # Prompt length 19 (non-divisible by chunk_size=4), crosses indexer_budget=8 and PLE EOS boundaries.
@@ -727,7 +724,6 @@ def test_tier3_conveyor_prefill_parity_and_reset(
             residency=True,
             vram_cache_mb=vram_mb,
             ram_cache_mb=ram_mb,
-            cache_policy=cache_policy,
             prefetch=False,
         ) as fast_engine,
     ):

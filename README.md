@@ -175,6 +175,8 @@ Raw results: [main run](docs/benchmarks/2026-12-08-rtx3050-laptop.json),
 
 ### Cache policy and prefetch
 
+Measured at v1. The LRU policy and its `--cache-policy` option have since been removed.
+
 | Cache policy | Prefetch | Generate, tokens/s | Not in cache | Read from SSD per token |
 |---|---|---|---|---|
 | LFU (default) | On (default) | 2.24 | 18.4% | 183 MB |

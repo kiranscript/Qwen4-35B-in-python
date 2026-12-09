@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import heapq
 import math
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from .config import Qwen4Config
@@ -25,31 +24,32 @@ if TYPE_CHECKING:
 DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
 DEFAULT_RAM_RESERVE_BYTES = int(1.2 * 1024**3)
 HOST_RAM_ENVELOPE_BYTES = 6 * 1024**3
-_VALID_CACHE_POLICIES = frozenset({"lfu", "lru"})
+# Settings of the cache that Headline benchmark runs tune (#25). Spare slots are VRAM bank slots kept free during
+# decoding so a cold expert can run without evicting a hot one; the default is this many per routed expert of a token.
+DEFAULT_SPARE_SLOTS_PER_ROUTE = 2
+# A cache score halves every this many tokens (LFU with decay), so recent routing outweighs old routing.
+DEFAULT_DECAY_HALF_LIFE_TOKENS = 8.0
+_RESCALE_ABOVE = 2.0**200
 
 ExpertKey = tuple[int, int]
 
 
 @dataclass
 class _PendingPrefetch:
-    layer_idx: int
-    buf_set: int
-    slot_by_key: dict[ExpertKey, int]
+    """Lookahead reads in flight for one layer, each into a RAM slot held until the group has landed."""
+
     group: int
+    slots: dict[ExpertKey, int]
     started: float
     total_bytes: int
+    landed: bool = False
+
+    def has_landed(self) -> bool:
+        return self.landed
 
 
-@dataclass
-class _DecodeAdmission:
-    """The cache decisions of one decoded layer, applied once the graph reading its slots has been replayed."""
-
-    access_records: dict[ExpertKey, tuple[float, int]]
-    pre_vram_slot: dict[ExpertKey, int]
-    pre_ram_slot: dict[ExpertKey, int]
-    staged_idx_by_key: dict[ExpertKey, int]
-    demand_bufs: dict[ExpertKey, torch.Tensor]
-    prefetched: dict[ExpertKey, torch.Tensor]
+def _always_done() -> bool:
+    return True
 
 
 def _read_meminfo_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> tuple[int, int]:
@@ -139,71 +139,66 @@ def _resolve_device(device: torch.device | str) -> torch.device:
     return dev
 
 
-class _PoolIndex:
-    """Slot directory supporting O(1) LRU eviction and lazy-heap LFU-with-decay eviction."""
+class _Pool:
+    """The Expert slots of one tier: who owns each slot, and the owner's score.
 
-    def __init__(self, capacity: int, policy: str) -> None:
-        self.capacity = capacity
-        self.policy = policy
-        self.slots: OrderedDict[ExpertKey, int] = OrderedDict()
-        self.free_slots: list[int] = list(reversed(range(capacity)))
-        self.owners: list[ExpertKey | None] = [None] * capacity
-        self._heap: list[tuple[float, int, ExpertKey]] = []
+    Eviction takes the lowest score. ``vacant`` is what a slot nobody owns shows (``-inf`` in the RAM tier, where an
+    empty slot is the best victim; ``+inf`` in the VRAM bank, where only owned slots can be evicted). ``+inf`` also
+    marks a slot that must not be evicted right now, so :meth:`vacate` leaves it alone.
+    """
 
-    def __contains__(self, key: ExpertKey) -> bool:
-        return key in self.slots
+    def __init__(self, count: int, vacant: float) -> None:
+        self.vacant = vacant
+        self.slot_of: dict[ExpertKey, int] = {}
+        self.owner: list[ExpertKey | None] = [None] * count
+        self.score = np.full(count, vacant)
 
-    def __len__(self) -> int:
-        return len(self.slots)
+    def assign(self, key: ExpertKey, slot: int, score: float) -> ExpertKey | None:
+        """Give ``slot`` to ``key`` and return the expert it evicts, if any."""
+        old = self.owner[slot]
+        if old is not None:
+            del self.slot_of[old]
+        self.slot_of[key], self.owner[slot], self.score[slot] = slot, key, score
+        return old
 
-    def has_free(self) -> bool:
-        return bool(self.free_slots)
+    def vacate(self, slot: int) -> None:
+        old = self.owner[slot]
+        if old is not None:
+            del self.slot_of[old]
+            self.owner[slot] = None
+        if self.score[slot] != math.inf:
+            self.score[slot] = self.vacant
 
-    def touch(self, key: ExpertKey, score: float, seq: int) -> None:
-        self.slots.move_to_end(key)
-        if self.policy == "lfu":
-            heapq.heappush(self._heap, (score, seq, key))
-
-    def insert(self, key: ExpertKey, score: float, seq: int) -> int:
-        slot = self.free_slots.pop()
-        self.slots[key] = slot
-        self.owners[slot] = key
-        if self.policy == "lfu":
-            heapq.heappush(self._heap, (score, seq, key))
-        return slot
-
-    def remove(self, key: ExpertKey) -> int:
-        slot = self.slots.pop(key)
-        self.owners[slot] = None
-        self.free_slots.append(slot)
-        return slot
-
-    def peek_victim(self, freq: dict[ExpertKey, float], last_seq: dict[ExpertKey, int]) -> tuple[float, ExpertKey]:
-        if self.policy == "lru":
-            victim_key = next(iter(self.slots))
-            return freq.get(victim_key, 0.0), victim_key
-        while self._heap:
-            score, seq, key = self._heap[0]
-            if key in self.slots and freq.get(key, 0.0) == score and last_seq.get(key, -1) == seq:
-                return score, key
-            heapq.heappop(self._heap)
-        raise RuntimeError("LFU heap out of sync with resident slots.")
-
-    def rebuild_heap(self, freq: dict[ExpertKey, float], last_seq: dict[ExpertKey, int]) -> None:
-        if self.policy != "lfu":
-            return
-        self._heap = [(freq.get(k, 0.0), last_seq.get(k, 0), k) for k in self.slots]
-        heapq.heapify(self._heap)
+    def weakest(self) -> tuple[int, float]:
+        """The slot with the lowest score, and that score (``(-1, inf)`` for a pool with no slots)."""
+        if not len(self.score):
+            return -1, math.inf
+        slot = int(self.score.argmin())
+        return slot, float(self.score[slot])
 
     def clear(self) -> None:
-        self.slots.clear()
-        self.free_slots = list(reversed(range(self.capacity)))
-        self.owners = [None] * self.capacity
-        self._heap.clear()
+        self.slot_of.clear()
+        self.owner = [None] * len(self.owner)
+        self.score[:] = self.vacant
 
 
 class ResidencyManager:
-    """Global multi-layer 3-tier expert residency pools (VRAM bank, RAM tier, Staging buffer)."""
+    """Global 3-tier expert residency: the VRAM bank, the RAM tier and the SSD (ADR-0005, amended).
+
+    The VRAM bank and the RAM tier hold different experts, never the same one. Scores are LFU with decay: each use
+    of an expert adds an increment that grows by a factor of two every ``decay_half_life`` tokens, so scores need no
+    ageing pass. A missed expert joins the VRAM bank only if it outscores the weakest resident, and the expert it
+    evicts moves down to the RAM tier only if it outscores that tier's weakest.
+
+    Decoding runs missed experts from **Spare slots**: ``spare_slots`` extra VRAM bank slots that are free between
+    layers. A miss is copied into one, runs from it, and if it is then admitted the slot simply becomes its home, so
+    admission needs no copy. SSD reads land directly in RAM-tier slots (the tier has at least one route's worth of
+    slots for this), where an expert that is not admitted to the bank stays as a RAM entry. A RAM slot is never reused
+    while an SSD read or a GPU copy still targets it: each is held (generation-stamped, so a newer hold outlives an
+    older one) until its read has landed or its copy's CUDA event is done.
+
+    **Conveyor prefill** still streams cold experts through GPU **Staging buffers** from a host landing area.
+    """
 
     def __init__(
         self,
@@ -214,18 +209,16 @@ class ResidencyManager:
         device: torch.device | str = "cpu",
         vram_cache_mb: float | None = None,
         ram_cache_mb: float | None = None,
-        cache_policy: str = "lfu",
         prefetch: bool = True,
         vram_reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
         ram_reserve_bytes: int = DEFAULT_RAM_RESERVE_BYTES,
         vram_budget_bytes: int | None = None,
         ram_budget_bytes: int | None = None,
         staging_slots: int | None = None,
-        lfu_decay_interval: int | None = None,
+        spare_slots: int | None = None,
+        decay_half_life: float = DEFAULT_DECAY_HALF_LIFE_TOKENS,
         stats_callback: Callable[[int, float], None] | None = None,
     ) -> None:
-        if cache_policy not in _VALID_CACHE_POLICIES:
-            raise ValueError(f"Unsupported cache_policy {cache_policy!r}; expected 'lfu' or 'lru'.")
         _validate_cache_mb("vram_cache_mb", vram_cache_mb)
         _validate_cache_mb("ram_cache_mb", ram_cache_mb)
         if vram_reserve_bytes < 0 or ram_reserve_bytes < 0:
@@ -234,14 +227,16 @@ class ResidencyManager:
             raise ValueError(f"vram_budget_bytes must be non-negative, got {vram_budget_bytes}.")
         if ram_budget_bytes is not None and ram_budget_bytes < 0:
             raise ValueError(f"ram_budget_bytes must be non-negative, got {ram_budget_bytes}.")
+        if not (math.isfinite(decay_half_life) and decay_half_life > 0.0):
+            raise ValueError(f"decay_half_life must be a positive number of tokens, got {decay_half_life!r}.")
 
         self.config = config
         self.expert_offsets = expert_offsets
         self.reader = reader
         self.device = _resolve_device(device)
-        self.cache_policy = cache_policy
         self.prefetch = bool(prefetch)
         self.stats_callback = stats_callback
+        self.decay_half_life = float(decay_half_life)
 
         has_q4_1 = any(loc.down_quant_type == QuantType.Q4_1 for loc in expert_offsets.values())
         down_max_qt = QuantType.Q4_1 if has_q4_1 else QuantType.Q4_0
@@ -252,19 +247,23 @@ class ResidencyManager:
         )
         self.head_offsets = self._head_offsets(config, expert_offsets, self.layout)
         slot_bytes = self.layout.slot_bytes
+        routes = config.num_experts_per_tok
         total_experts = config.num_hidden_layers * config.num_experts
 
-        default_staging = max(2 * config.num_experts_per_tok, 16)
         if staging_slots is None:
-            resolved_staging = default_staging
+            resolved_staging = max(2 * routes, 16)
+        elif staging_slots < routes:
+            raise ValueError(f"staging_slots ({staging_slots}) must be >= num_experts_per_tok ({routes}).")
         else:
-            if staging_slots < config.num_experts_per_tok:
-                raise ValueError(
-                    f"staging_slots ({staging_slots}) must be >= num_experts_per_tok ({config.num_experts_per_tok})."
-                )
             resolved_staging = staging_slots
         self.staging_slots = resolved_staging
         staging_bytes = resolved_staging * slot_bytes
+
+        # A decoded layer's misses each need a Spare slot, so fewer than one route's worth would stall decoding.
+        self.spare_slots = DEFAULT_SPARE_SLOTS_PER_ROUTE * routes if spare_slots is None else spare_slots
+        if self.spare_slots < routes:
+            raise ValueError(f"spare_slots ({self.spare_slots}) must be >= num_experts_per_tok ({routes}).")
+        spare_bytes = self.spare_slots * slot_bytes
 
         if vram_cache_mb is not None:
             self.vram_slots = min(total_experts, int(vram_cache_mb * 1024 * 1024) // slot_bytes)
@@ -276,52 +275,43 @@ class ResidencyManager:
                 free_vram, _ = torch.cuda.mem_get_info(self.device)
             else:
                 free_vram = 0
-            usable_vram = max(0, free_vram - vram_reserve_bytes - staging_bytes)
+            usable_vram = max(0, free_vram - vram_reserve_bytes - staging_bytes - spare_bytes)
             self.vram_slots = min(total_experts, usable_vram // slot_bytes)
 
-        # Host Expert slots that NVMe reads land in before they are copied to the GPU: one set for demand reads and
-        # two for Lookahead prefetch.
-        landing_sets = 3 if self.prefetch else 1
+        # Prefill streams NVMe reads through one host landing area (``staging_slots`` slots); decoding reads straight
+        # into the RAM tier, which therefore never has fewer slots than one route needs.
         landing_slots = max(resolved_staging, 1)
-        landing_bytes = landing_sets * landing_slots * slot_bytes
-
         if ram_cache_mb is not None:
-            self.ram_slots = min(total_experts, int(ram_cache_mb * 1024 * 1024) // slot_bytes)
+            requested_ram = int(ram_cache_mb * 1024 * 1024) // slot_bytes
         else:
+            overhead = ram_reserve_bytes + landing_slots * slot_bytes
             if ram_budget_bytes is None:
                 usable_ram = default_ram_tier_budget_bytes(
                     available_bytes=available_host_ram_bytes(),
                     total_bytes=total_host_ram_bytes(),
                     cgroup_max_bytes=cgroup_memory_max_bytes(),
-                    overhead_bytes=ram_reserve_bytes + landing_bytes,
+                    overhead_bytes=overhead,
                 )
             else:
-                usable_ram = max(0, ram_budget_bytes - ram_reserve_bytes - landing_bytes)
-            self.ram_slots = min(total_experts, usable_ram // slot_bytes)
+                usable_ram = max(0, ram_budget_bytes - overhead)
+            requested_ram = usable_ram // slot_bytes
+        self.ram_slots = min(total_experts, max(requested_ram, routes))
 
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
-        self.vram_bank = torch.empty((self.vram_slots, slot_bytes), dtype=torch.uint8, device=self.device)
+        self.vram_bank = torch.empty(
+            (self.vram_slots + self.spare_slots, slot_bytes), dtype=torch.uint8, device=self.device
+        )
         self.staging = torch.empty((self.staging_slots, slot_bytes), dtype=torch.uint8, device=self.device)
-        pin = self._is_cuda
 
         def host_slots(count: int) -> torch.Tensor:
-            return host_empty(count * slot_bytes, pin=pin).view(count, slot_bytes)
+            return host_empty(count * slot_bytes, pin=self._is_cuda).view(count, slot_bytes)
 
         self.ram_tier = host_slots(self.ram_slots)
-        self._demand_slots = host_slots(landing_slots)
-        self._prefetch_slots: list[torch.Tensor] = (
-            [host_slots(landing_slots) for _ in range(2)] if self.prefetch else []
-        )
+        self._landing = host_slots(landing_slots)
 
         self._copy_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device) if self._is_cuda else None
         self._demand_copy_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
         self._demand_copy_recorded = False
-        self._prefetch_copy_done: list[torch.cuda.Event] = (
-            [torch.cuda.Event(), torch.cuda.Event()] if (self._is_cuda and self.prefetch) else []
-        )
-        self._prefetch_copy_recorded = [False, False]
-        self._ram_d2h_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
-        self._ram_d2h_recorded = False
         self._conveyor_h2d_done: list[torch.cuda.Event] = (
             [torch.cuda.Event(), torch.cuda.Event()] if self._is_cuda else []
         )
@@ -330,22 +320,22 @@ class ResidencyManager:
             [torch.cuda.Event(), torch.cuda.Event()] if self._is_cuda else []
         )
         self._conveyor_compute_recorded = [False, False]
-        self._decode_admission: _DecodeAdmission | None = None
-        self._pending_prefetches: dict[int, _PendingPrefetch] = {}
-        # RAM-tier slots that a queued host-to-GPU copy may still be reading.
-        self._ram_h2d_done: torch.cuda.Event | None = torch.cuda.Event() if self._is_cuda else None
-        self._ram_slots_in_h2d: set[int] = set()
 
-        self._vram_pool = _PoolIndex(self.vram_slots, cache_policy)
-        self._ram_pool = _PoolIndex(self.ram_slots, cache_policy)
-        self._freq: dict[ExpertKey, float] = {}
-        self._last_seq: dict[ExpertKey, int] = {}
-        self._access_seq = 0
-        self._lfu_decay_interval = (
-            lfu_decay_interval
-            if lfu_decay_interval is not None
-            else max(256, 4 * max(self.vram_slots + self.ram_slots, 16))
-        )
+        self._vram = _Pool(self.vram_bank.shape[0], math.inf)
+        self._vram_free: list[int] = list(reversed(range(self.vram_bank.shape[0])))
+        self._ram = _Pool(self.ram_slots, -math.inf)
+        # Per RAM slot: the generation of its newest hold, and the holds (slot, generation, "is it done?") still open.
+        self._ram_generation = [0] * self.ram_slots
+        self._holds: list[tuple[int, int, Callable[[], bool]]] = []
+        self._pinned_ram: list[int] = []  # slots in use by the operation being queued, held once it is
+        self._prefetched: set[ExpertKey] = set()  # RAM entries that arrived by Lookahead and have not been used
+        self._pending_prefetches: dict[int, _PendingPrefetch] = {}
+        self._misses: list[tuple[ExpertKey, int, int]] = []  # (expert, Spare slot, RAM slot) of the last decoded layer
+
+        self._experts_per_layer = config.num_experts
+        self._score = np.zeros(total_experts)
+        self._increment = 1.0
+        self._growth = 2.0 ** (1.0 / self.decay_half_life)
 
         self.vram_hits = 0
         self.ram_hits = 0
@@ -353,73 +343,117 @@ class ResidencyManager:
         self.prefetch_issued = 0
         self.prefetch_hits = 0
 
-    def _record_access(self, key: ExpertKey) -> float:
-        self._access_seq += 1
-        if self.cache_policy == "lfu" and self._access_seq % self._lfu_decay_interval == 0:
-            for k in list(self._freq):
-                new_val = self._freq[k] * 0.5
-                if new_val < 0.01 and k not in self._vram_pool and k not in self._ram_pool:
-                    del self._freq[k]
-                    self._last_seq.pop(k, None)
-                else:
-                    self._freq[k] = new_val
-            self._vram_pool.rebuild_heap(self._freq, self._last_seq)
-            self._ram_pool.rebuild_heap(self._freq, self._last_seq)
+    @property
+    def vram_resident(self) -> dict[ExpertKey, int]:
+        """The experts cached in the VRAM bank and their bank slot."""
+        return self._vram.slot_of
 
-        score = self._freq.get(key, 0.0) + 1.0
-        self._freq[key] = score
-        self._last_seq[key] = self._access_seq
-        return score
+    @property
+    def ram_resident(self) -> dict[ExpertKey, int]:
+        """The experts cached in the RAM tier and their slot."""
+        return self._ram.slot_of
 
-    def _admit_to_ram(self, key: ExpertKey, score: float, seq: int) -> None:
-        if self.ram_slots <= 0 or key in self._ram_pool:
-            return
-        if self._ram_pool.has_free():
-            self._ram_pool.insert(key, score, seq)
-            return
-        if self.cache_policy == "lru":
-            _, victim = self._ram_pool.peek_victim(self._freq, self._last_seq)
-            self._ram_pool.remove(victim)
-            self._ram_pool.insert(key, score, seq)
-            return
-        victim_score, victim = self._ram_pool.peek_victim(self._freq, self._last_seq)
-        if score > victim_score:
-            self._ram_pool.remove(victim)
-            self._ram_pool.insert(key, score, seq)
+    # -- scores -----------------------------------------------------------------------------------------------------
 
-    def _admit_miss_policy(self, key: ExpertKey, score: float, seq: int) -> None:
-        if key in self._vram_pool:
-            self._vram_pool.touch(key, score, seq)
-            return
+    def _advance_clock(self) -> None:
+        """A token has passed: later uses count for more than earlier ones."""
+        self._increment *= self._growth
+        if self._increment > _RESCALE_ABOVE:
+            factor = 1.0 / self._increment
+            for scores in (self._score, self._vram.score, self._ram.score):
+                scores *= factor
+            self._increment = 1.0
 
-        from_ram = key in self._ram_pool
-        if self.vram_slots <= 0:
-            if from_ram:
-                self._ram_pool.touch(key, score, seq)
+    def _touch(self, key: ExpertKey) -> float:
+        index = key[0] * self._experts_per_layer + key[1]
+        self._score[index] += self._increment
+        return float(self._score[index])
+
+    def _score_of(self, key: ExpertKey) -> float:
+        return float(self._score[key[0] * self._experts_per_layer + key[1]])
+
+    # -- RAM slot holds ---------------------------------------------------------------------------------------------
+
+    def _fence(self) -> Callable[[], bool]:
+        """Something that says whether the GPU work queued so far has finished."""
+        if not self._is_cuda:
+            return _always_done
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self.device))
+        return event.query
+
+    def _hold(self, slot: int, done: Callable[[], bool]) -> None:
+        """Keep ``slot`` from being evicted or reused until ``done()``. A newer hold replaces an older one."""
+        self._ram_generation[slot] += 1
+        self._ram.score[slot] = math.inf
+        self._holds.append((slot, self._ram_generation[slot], done))
+
+    def _pin(self, slot: int) -> None:
+        """Take ``slot`` for the operation being queued; :meth:`_seal_pins` holds it until the GPU is done with it."""
+        self._ram_generation[slot] += 1
+        self._ram.score[slot] = math.inf
+        self._pinned_ram.append(slot)
+
+    def _seal_pins(self) -> None:
+        if self._pinned_ram:
+            done = self._fence()
+            for slot in self._pinned_ram:
+                self._hold(slot, done)
+            self._pinned_ram = []
+
+    def _release_holds(self) -> None:
+        """Free the slots whose newest hold is done. A hold that a newer one replaced never frees anything."""
+        live = []
+        for slot, generation, done in self._holds:
+            if self._ram_generation[slot] != generation:
+                continue
+            if done():
+                owner = self._ram.owner[slot]
+                self._ram.score[slot] = -math.inf if owner is None else self._score_of(owner)
             else:
-                self._admit_to_ram(key, score, seq)
-            return
+                live.append((slot, generation, done))
+        self._holds = live
 
-        if self._vram_pool.has_free():
-            if from_ram:
-                self._ram_pool.remove(key)
-            self._vram_pool.insert(key, score, seq)
-            return
+    def _ram_take(self, key: ExpertKey, *, may_wait: bool = False) -> int | None:
+        """Give ``key`` the weakest RAM slot nobody is using, or ``None`` if every slot is in use."""
+        slot, score = self._ram.weakest()
+        if score == math.inf and may_wait and slot >= 0:
+            if self._is_cuda:
+                torch.cuda.current_stream(self.device).synchronize()
+            self._release_holds()
+            slot, score = self._ram.weakest()
+        if slot < 0 or score == math.inf:
+            return None
+        evicted = self._ram.assign(key, slot, math.inf)
+        if evicted is not None:
+            self._prefetched.discard(evicted)
+        return slot
 
-        victim_score, victim = self._vram_pool.peek_victim(self._freq, self._last_seq)
-        should_admit = self.cache_policy == "lru" or score > victim_score
-        if not should_admit:
-            if from_ram:
-                self._ram_pool.touch(key, score, seq)
-            else:
-                self._admit_to_ram(key, score, seq)
-            return
+    # -- admission --------------------------------------------------------------------------------------------------
 
-        if from_ram:
-            self._ram_pool.remove(key)
-        self._vram_pool.remove(victim)
-        self._vram_pool.insert(key, score, seq)
-        self._admit_to_ram(victim, self._freq.get(victim, 0.0), self._last_seq.get(victim, 0))
+    def _demote(self, key: ExpertKey, bank_slot: int) -> None:
+        """Copy the expert just evicted from bank slot ``bank_slot`` to the RAM tier if it outscores its weakest."""
+        slot, weakest = self._ram.weakest()
+        if slot < 0 or not self._score_of(key) > weakest:
+            return
+        evicted = self._ram.assign(key, slot, math.inf)
+        if evicted is not None:
+            self._prefetched.discard(evicted)
+        self._pin(slot)
+        self.ram_tier[slot].copy_(self.vram_bank[bank_slot], non_blocking=self._is_cuda)
+
+    def _make_room(self, score: float) -> int | None:
+        """A bank slot for an expert with ``score``: a free one, or the weakest resident's if it is outscored."""
+        if len(self._vram.slot_of) < self.vram_slots:
+            return self._vram_free.pop()
+        slot, weakest = self._vram.weakest()
+        if slot < 0 or not score > weakest:
+            return None
+        evicted = self._vram.owner[slot]
+        assert evicted is not None
+        self._vram.vacate(slot)
+        self._demote(evicted, slot)
+        return slot
 
     @staticmethod
     def _head_offsets(
@@ -477,94 +511,154 @@ class ResidencyManager:
         if record_stats and self.stats_callback is not None and total_bytes > 0:
             self.stats_callback(total_bytes, max(time.perf_counter() - started, 1e-9))
 
-    def _drain_pending_prefetch(
-        self, target_layer: int | None = None, *, record_stats: bool = True
-    ) -> dict[ExpertKey, torch.Tensor]:
+    def _submit_into(self, targets: dict[ExpertKey, torch.Tensor]) -> tuple[int, int]:
+        """Queue the reads of ``targets`` (expert -> slot to land in) and return their group and expert bytes."""
+        reads: list[tuple[int, int, int]] = []
+        total_bytes = 0
+        for key, dst in targets.items():
+            key_reads, key_bytes = self._expert_reads(key, dst)
+            reads.extend(key_reads)
+            total_bytes += key_bytes
+        return self.reader.submit(reads), total_bytes
+
+    # -- Lookahead prefetch -----------------------------------------------------------------------------------------
+
+    def _land_prefetch(self, target_layer: int | None = None, *, record_stats: bool = True) -> None:
+        """Wait for the Lookahead reads of ``target_layer`` (all layers if ``None``); their experts stay in RAM."""
         if target_layer is None:
-            for key_layer in list(self._pending_prefetches):
-                self._drain_pending_prefetch(key_layer, record_stats=record_stats)
-            return {}
+            for layer in list(self._pending_prefetches):
+                self._land_prefetch(layer, record_stats=record_stats)
+            return
         pending = self._pending_prefetches.pop(target_layer, None)
         if pending is None:
-            return {}
+            return
         self._await_reads(pending.group, pending.started, pending.total_bytes, record_stats=record_stats)
-        buf = self._prefetch_slots[pending.buf_set]
-        return {key: buf[slot_idx] for key, slot_idx in pending.slot_by_key.items()}
+        pending.landed = True
+        for key, slot in pending.slots.items():
+            if self._ram.owner[slot] == key:
+                self._prefetched.add(key)
+        self._release_holds()
 
     def schedule_prefetch(self, layer_idx: int, predicted_expert_ids: torch.Tensor) -> None:
-        """Predictively submit non-blocking NVMe reads for layer ``layer_idx`` misses."""
+        """Predictively submit non-blocking NVMe reads, into RAM slots, for the experts layer ``layer_idx`` may need."""
         if not self.prefetch:
             return
-        if layer_idx in self._pending_prefetches:
-            self._drain_pending_prefetch(layer_idx)
+        self._release_holds()
+        self._land_prefetch(layer_idx)
 
-        buf_set = layer_idx % 2
-        landing = self._prefetch_slots[buf_set]
-        max_slots = int(landing.shape[0])
-        seen: set[int] = set()
-        miss_keys: list[ExpertKey] = []
-        for eid in predicted_expert_ids.tolist():
-            eid_int = int(eid)
-            if eid_int in seen:
+        # Reads in flight hold their slots, so leave a route's worth of RAM slots for the demand reads of a layer.
+        room = (
+            self.ram_slots
+            - self.config.num_experts_per_tok
+            - sum(len(p.slots) for p in self._pending_prefetches.values())
+        )
+        room = min(room, self.staging_slots)
+        slots: dict[ExpertKey, int] = {}
+        for eid in dict.fromkeys(int(e) for e in predicted_expert_ids.tolist()):
+            key = (layer_idx, eid)
+            if key in self._vram.slot_of or key in self._ram.slot_of:
                 continue
-            seen.add(eid_int)
-            key = (layer_idx, eid_int)
-            if key in self._vram_pool or key in self._ram_pool:
-                continue
-            miss_keys.append(key)
-            if len(miss_keys) >= max_slots:
+            if len(slots) >= room:
                 break
-
-        if not miss_keys:
+            slot = self._ram_take(key)
+            if slot is None:
+                break
+            slots[key] = slot
+        if not slots:
             return
 
-        if self._is_cuda and self._prefetch_copy_recorded[buf_set]:
-            self._prefetch_copy_done[buf_set].synchronize()
-            self._prefetch_copy_recorded[buf_set] = False
-
-        reads: list[tuple[int, int, int]] = []
-        slot_by_key: dict[ExpertKey, int] = {}
-        total_bytes = 0
-        for idx, key in enumerate(miss_keys):
-            key_reads, key_bytes = self._expert_reads(key, landing[idx])
-            reads.extend(key_reads)
-            total_bytes += key_bytes
-            slot_by_key[key] = idx
-
         started = time.perf_counter()
-        group = self.reader.submit(reads)
-        self.prefetch_issued += len(slot_by_key)
-        self._pending_prefetches[layer_idx] = _PendingPrefetch(
-            layer_idx=layer_idx,
-            buf_set=buf_set,
-            slot_by_key=slot_by_key,
-            group=group,
-            started=started,
-            total_bytes=total_bytes,
-        )
+        group, total_bytes = self._submit_into({key: self.ram_tier[slot] for key, slot in slots.items()})
+        self.prefetch_issued += len(slots)
+        pending = _PendingPrefetch(group=group, slots=slots, started=started, total_bytes=total_bytes)
+        for slot in slots.values():
+            self._hold(slot, pending.has_landed)
+        self._pending_prefetches[layer_idx] = pending
 
-    def _read_experts(self, keys: list[ExpertKey]) -> dict[ExpertKey, torch.Tensor]:
-        """Read experts from NVMe into the demand slots, and return when they have all arrived."""
-        if not keys:
-            return {}
-        if self._is_cuda and self._demand_copy_recorded:
-            assert self._demand_copy_done is not None
-            self._demand_copy_done.synchronize()
-            self._demand_copy_recorded = False
+    def _count_ram_use(self, key: ExpertKey) -> None:
+        if key in self._prefetched:  # it was read from the SSD for this use, ahead of time
+            self._prefetched.discard(key)
+            self.nvme_misses += 1
+            self.prefetch_hits += 1
+        else:
+            self.ram_hits += 1
 
-        reads: list[tuple[int, int, int]] = []
-        total_bytes = 0
-        out: dict[ExpertKey, torch.Tensor] = {}
-        for idx, key in enumerate(keys):
-            dst_slot = self._demand_slots[idx]
-            key_reads, key_bytes = self._expert_reads(key, dst_slot)
-            reads.extend(key_reads)
-            total_bytes += key_bytes
-            out[key] = dst_slot
+    # -- decoding ---------------------------------------------------------------------------------------------------
 
-        started = time.perf_counter()
-        self._await_reads(self.reader.submit(reads), started, total_bytes)
-        return out
+    def resolve_decode(self, layer_idx: int, expert_ids: Sequence[int]) -> list[int]:
+        """Choose a VRAM bank slot for each expert one decode token routes to in ``layer_idx``.
+
+        VRAM hits keep their slot. Every other expert is copied into a Spare slot, from the RAM tier or from an SSD
+        read that blocks here, and runs from there. Nothing is evicted yet: :meth:`admit_decode` applies the
+        admissions once the graph that reads these slots has been replayed.
+        """
+        if layer_idx == 0:
+            self._advance_clock()
+        self.admit_decode()
+        self._release_holds()
+        self._land_prefetch(layer_idx)
+
+        slots: list[int] = []
+        placed: dict[ExpertKey, int] = {}
+        copies: list[tuple[int, int]] = []  # (Spare slot, RAM slot)
+        reads: dict[ExpertKey, int] = {}
+        for eid in expert_ids:
+            key = (layer_idx, eid)
+            score = self._touch(key)
+            if key in placed:
+                slots.append(placed[key])
+                continue
+            if key in self._vram.slot_of:
+                slot = self._vram.slot_of[key]
+                self.vram_hits += 1
+                self._vram.score[slot] = score
+                slots.append(slot)
+                continue
+            spare = self._vram_free.pop()
+            if key in self._ram.slot_of:
+                ram_slot = self._ram.slot_of[key]
+                self._count_ram_use(key)
+                self._pin(ram_slot)
+            else:
+                self.nvme_misses += 1
+                taken = self._ram_take(key, may_wait=True)
+                if taken is None:
+                    raise RuntimeError("The RAM tier has no free slot to read an expert into.")
+                ram_slot = taken
+                reads[key] = ram_slot
+                self._pin(ram_slot)
+            placed[key] = spare
+            copies.append((spare, ram_slot))
+            self._misses.append((key, spare, ram_slot))
+            slots.append(spare)
+
+        if reads:
+            started = time.perf_counter()
+            group, total_bytes = self._submit_into({key: self.ram_tier[slot] for key, slot in reads.items()})
+            self._await_reads(group, started, total_bytes)
+        for spare, ram_slot in copies:
+            self.vram_bank[spare].copy_(self.ram_tier[ram_slot], non_blocking=self._is_cuda)
+        self._seal_pins()
+        return slots
+
+    def admit_decode(self) -> None:
+        """Apply the cache admissions of the last :meth:`resolve_decode`, once its slots have been consumed.
+
+        An admitted expert keeps the Spare slot it ran from, the slot of the resident it evicts becomes a Spare slot,
+        and the evicted resident is copied down to the RAM tier if it outscores that tier's weakest.
+        """
+        misses, self._misses = self._misses, []
+        for key, spare, ram_slot in misses:
+            room = self._make_room(self._score_of(key))
+            if room is None:
+                self._vram_free.append(spare)  # a cold expert: it stays in the RAM tier only
+                continue
+            self._vram_free.append(room)
+            self._vram.assign(key, spare, self._score_of(key))
+            self._ram.vacate(ram_slot)  # the tiers never hold the same expert
+        self._seal_pins()
+
+    # -- Conveyor prefill -------------------------------------------------------------------------------------------
 
     def _compute_prefill_batches(
         self,
@@ -584,142 +678,6 @@ class ResidencyManager:
             down_quant_type,
             head_offset=head_offset,
             out_dtype=out_dtype,
-        )
-
-    def _mark_ram_reads(self, ram_slots: Sequence[int]) -> None:
-        """Remember RAM slots read by the copies just queued on the copy stream."""
-        if ram_slots and self._ram_h2d_done is not None and self._copy_stream is not None:
-            self._ram_h2d_done.record(self._copy_stream)
-            self._ram_slots_in_h2d.update(ram_slots)
-
-    def _wait_ram_reads(self) -> None:
-        if self._ram_slots_in_h2d:
-            assert self._ram_h2d_done is not None
-            self._ram_h2d_done.synchronize()
-            self._ram_slots_in_h2d.clear()
-
-    def _sync_tier_transfers(
-        self,
-        pre_vram_slot: dict[ExpertKey, int],
-        pre_ram_slot: dict[ExpertKey, int],
-        staged_idx_by_key: dict[ExpertKey, int],
-        demand_bufs: dict[ExpertKey, torch.Tensor],
-        prefetched: dict[ExpertKey, torch.Tensor],
-    ) -> None:
-        # Populate RAM tier from CPU buffers or GPU demotions before overwriting VRAM bank slots.
-        synced_d2h = False
-        d2h_issued = False
-        for key, r_slot in self._ram_pool.slots.items():
-            if pre_ram_slot.get(key) == r_slot:
-                continue
-            cpu_buf = demand_bufs[key] if key in demand_bufs else prefetched.get(key)
-            if cpu_buf is not None:
-                if not synced_d2h and self._is_cuda and self._ram_d2h_recorded:
-                    assert self._ram_d2h_done is not None
-                    self._ram_d2h_done.synchronize()
-                    self._ram_d2h_recorded = False
-                synced_d2h = True
-                if r_slot in self._ram_slots_in_h2d:
-                    self._wait_ram_reads()
-                self.ram_tier[r_slot].copy_(cpu_buf)
-            elif key in staged_idx_by_key:
-                self.ram_tier[r_slot].copy_(self.staging[staged_idx_by_key[key]], non_blocking=self._is_cuda)
-                d2h_issued = True
-            elif key in pre_vram_slot:
-                self.ram_tier[r_slot].copy_(self.vram_bank[pre_vram_slot[key]], non_blocking=self._is_cuda)
-                d2h_issued = True
-
-        if d2h_issued and self._is_cuda and self._ram_d2h_done is not None:
-            self._ram_d2h_done.record(torch.cuda.current_stream(self.device))
-            self._ram_d2h_recorded = True
-
-        for key, v_slot in self._vram_pool.slots.items():
-            if pre_vram_slot.get(key) == v_slot:
-                continue
-            if key in staged_idx_by_key:
-                self.vram_bank[v_slot].copy_(self.staging[staged_idx_by_key[key]], non_blocking=self._is_cuda)
-
-    def resolve_decode(self, layer_idx: int, expert_ids: Sequence[int]) -> list[int]:
-        """Choose an Expert slot for each expert one decode token routes to in ``layer_idx``.
-
-        VRAM hits keep their bank slot. Every other expert is staged: a RAM-tier or prefetched copy, or an NVMe read
-        that blocks here, is queued onto a Staging buffer slot. Nothing is evicted yet. :meth:`admit_decode` applies the
-        admissions once the graph that reads these slots has been replayed.
-        """
-        prefetched = self._drain_pending_prefetch(layer_idx)
-        pre_vram_slot = dict(self._vram_pool.slots)
-        pre_ram_slot = dict(self._ram_pool.slots)
-
-        slots: list[int] = []
-        staged_idx_by_key: dict[ExpertKey, int] = {}
-        sources: list[tuple[int, torch.Tensor]] = []
-        ram_slots_read: list[int] = []
-        nvme_keys: list[ExpertKey] = []
-        access_records: dict[ExpertKey, tuple[float, int]] = {}
-
-        for eid in expert_ids:
-            key = (layer_idx, eid)
-            score = self._record_access(key)
-            seq = self._access_seq
-            if key in pre_vram_slot:
-                self.vram_hits += 1
-                self._vram_pool.touch(key, score, seq)
-                slots.append(pre_vram_slot[key])
-                continue
-            if key in pre_ram_slot:
-                self.ram_hits += 1
-                self._ram_pool.touch(key, score, seq)
-            else:
-                self.nvme_misses += 1
-            if key not in staged_idx_by_key:
-                s_idx = len(staged_idx_by_key)
-                staged_idx_by_key[key] = s_idx
-                if key in pre_ram_slot:
-                    sources.append((s_idx, self.ram_tier[pre_ram_slot[key]]))
-                    ram_slots_read.append(pre_ram_slot[key])
-                elif key in prefetched:
-                    self.prefetch_hits += 1
-                    sources.append((s_idx, prefetched[key]))
-                else:
-                    nvme_keys.append(key)
-            access_records[key] = (score, seq)
-            slots.append(self.vram_slots + staged_idx_by_key[key])
-
-        demand_bufs = self._read_experts(nvme_keys)
-        sources.extend((staged_idx_by_key[key], demand_bufs[key]) for key in nvme_keys)
-        for s_idx, cpu_src in sources:
-            self.staging[s_idx].copy_(cpu_src, non_blocking=self._is_cuda)
-        if self._is_cuda:
-            assert self._ram_h2d_done is not None and self._demand_copy_done is not None
-            stream = torch.cuda.current_stream(self.device)
-            if ram_slots_read:
-                self._ram_h2d_done.record(stream)
-                self._ram_slots_in_h2d.update(ram_slots_read)
-            if demand_bufs:
-                self._demand_copy_done.record(stream)
-                self._demand_copy_recorded = True
-            if any(key in prefetched for key in staged_idx_by_key):
-                self._prefetch_copy_done[layer_idx % 2].record(stream)
-                self._prefetch_copy_recorded[layer_idx % 2] = True
-
-        self._decode_admission = _DecodeAdmission(
-            access_records, pre_vram_slot, pre_ram_slot, staged_idx_by_key, demand_bufs, prefetched
-        )
-        return slots
-
-    def admit_decode(self) -> None:
-        """Apply the cache admissions of the last :meth:`resolve_decode`, once its slots have been consumed."""
-        pending, self._decode_admission = self._decode_admission, None
-        if pending is None:
-            return
-        for key, (score, seq) in pending.access_records.items():
-            self._admit_miss_policy(key, score, seq)
-        self._sync_tier_transfers(
-            pending.pre_vram_slot,
-            pending.pre_ram_slot,
-            pending.staged_idx_by_key,
-            pending.demand_bufs,
-            pending.prefetched,
         )
 
     @staticmethod
@@ -743,6 +701,26 @@ class ResidencyManager:
             off += cnt
         return grouped
 
+    def _admit_streamed(self, key: ExpertKey, staged: torch.Tensor, host_copy: torch.Tensor | None) -> None:
+        """After a prefill chunk ran ``key`` from the Staging buffer: cache it in the VRAM bank or the RAM tier."""
+        score = self._score_of(key)
+        room = self._make_room(score)
+        if room is not None:
+            self.vram_bank[room].copy_(staged, non_blocking=self._is_cuda)
+            self._vram.assign(key, room, score)
+            if key in self._ram.slot_of:
+                self._ram.vacate(self._ram.slot_of[key])  # the tiers never hold the same expert
+            return
+        if host_copy is None:
+            return  # already in the RAM tier
+        slot, weakest = self._ram.weakest()
+        if slot >= 0 and score > weakest:
+            evicted = self._ram.assign(key, slot, math.inf)
+            if evicted is not None:
+                self._prefetched.discard(evicted)
+            self._pin(slot)
+            self.ram_tier[slot].copy_(host_copy)
+
     def execute_prefill(
         self,
         layer_idx: int,
@@ -755,34 +733,35 @@ class ResidencyManager:
         if hidden_states.shape[0] == 0:
             return torch.empty_like(hidden_states)
 
+        if layer_idx == 0:
+            self._advance_clock()
+        self.admit_decode()
+        self._release_holds()
+        self._land_prefetch(layer_idx)
         head = self.head_offsets[layer_idx]
-        prefetched = self._drain_pending_prefetch(layer_idx)
         if self._is_cuda and self._demand_copy_recorded and self._demand_copy_done is not None:
             self._demand_copy_done.synchronize()
             self._demand_copy_recorded = False
 
-        grouped = self._group_active_experts(top_k_index, top_k_weights)
-        pre_vram_slot: dict[ExpertKey, int] = dict(self._vram_pool.slots)
-        pre_ram_slot: dict[ExpertKey, int] = dict(self._ram_pool.slots)
-
-        vram_keys: list[ExpertKey] = []
         vram_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         stream_items: list[tuple[ExpertKey, torch.Tensor, torch.Tensor]] = []
-
-        for eid, rows, weights in grouped:
+        ram_source: dict[ExpertKey, int] = {}
+        for eid, rows, weights in self._group_active_experts(top_k_index, top_k_weights):
             key = (layer_idx, eid)
-            if key in pre_vram_slot:
+            score = self._touch(key)
+            if key in self._vram.slot_of:
+                slot = self._vram.slot_of[key]
                 self.vram_hits += 1
-                vram_keys.append(key)
-                vram_batches.append((self.vram_bank[pre_vram_slot[key]], rows, weights))
+                self._vram.score[slot] = score
+                vram_batches.append((self.vram_bank[slot], rows, weights))
+                continue
+            if key in self._ram.slot_of:
+                ram_source[key] = self._ram.slot_of[key]
+                self._pin(ram_source[key])  # nothing may reuse the slot before the whole call has read it
+                self._count_ram_use(key)
             else:
-                if key in pre_ram_slot:
-                    self.ram_hits += 1
-                else:
-                    self.nvme_misses += 1
-                    if key in prefetched:
-                        self.prefetch_hits += 1
-                stream_items.append((key, rows, weights))
+                self.nvme_misses += 1
+            stream_items.append((key, rows, weights))
 
         half = max(1, self.staging_slots // 2)
         num_bufs = 2 if self.staging_slots >= 2 else 1
@@ -790,24 +769,16 @@ class ResidencyManager:
 
         def submit_chunk_io(chunk_idx: int) -> tuple[int, int | None, float, int, dict[ExpertKey, torch.Tensor]]:
             buf_idx = chunk_idx % num_bufs
-            nvme_keys = [k for k, _, _ in chunks[chunk_idx] if k not in pre_ram_slot and k not in prefetched]
+            nvme_keys = [k for k, _, _ in chunks[chunk_idx] if k not in ram_source]
             if not nvme_keys:
                 return buf_idx, None, 0.0, 0, {}
             if self._is_cuda and self._conveyor_h2d_recorded[buf_idx]:
                 self._conveyor_h2d_done[buf_idx].synchronize()
                 self._conveyor_h2d_recorded[buf_idx] = False
-            reads: list[tuple[int, int, int]] = []
-            demand_bufs: dict[ExpertKey, torch.Tensor] = {}
-            total_bytes = 0
-            base_slot = buf_idx * half
-            for idx, key in enumerate(nvme_keys):
-                dst_slot = self._demand_slots[base_slot + idx]
-                k_reads, k_bytes = self._expert_reads(key, dst_slot)
-                reads.extend(k_reads)
-                total_bytes += k_bytes
-                demand_bufs[key] = dst_slot
+            targets = {key: self._landing[buf_idx * half + idx] for idx, key in enumerate(nvme_keys)}
             started = time.perf_counter()
-            return buf_idx, self.reader.submit(reads), started, total_bytes, demand_bufs
+            group, total_bytes = self._submit_into(targets)
+            return buf_idx, group, started, total_bytes, targets
 
         next_io = submit_chunk_io(0) if chunks else None
 
@@ -818,22 +789,16 @@ class ResidencyManager:
         else:
             out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
 
-        for key in vram_keys:
-            score = self._record_access(key)
-            self._vram_pool.touch(key, score, self._access_seq)
-
         if not chunks:
             return out_acc.to(hidden_states.dtype)
 
         compute_stream = torch.cuda.current_stream(self.device) if self._is_cuda else None
-        pending_ram_keys: dict[ExpertKey, int] = {
-            k: pre_ram_slot[k] for k, _, _ in stream_items if k in pre_ram_slot
-        }
-        evicted_pending_ram: dict[ExpertKey, torch.Tensor] = {}
+        if self._copy_stream is not None and compute_stream is not None:
+            self._copy_stream.wait_stream(compute_stream)  # RAM slots may still be receiving demoted experts
 
         for chunk_idx, chunk in enumerate(chunks):
             assert next_io is not None
-            buf_idx, group, started, total_bytes, demand_bufs = next_io
+            buf_idx, group, started, total_bytes, host_rows = next_io
             next_io = None
             if group is not None:
                 self._await_reads(group, started, total_bytes)
@@ -841,24 +806,11 @@ class ResidencyManager:
                 next_io = submit_chunk_io(chunk_idx + 1)
 
             base_slot = buf_idx * half
-            staged_idx_by_key: dict[ExpertKey, int] = {}
             chunk_sources: list[tuple[int, torch.Tensor]] = []
             eval_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-            ram_slots_read: list[int] = []
-
             for idx, (key, rows, weights) in enumerate(chunk):
                 s_idx = base_slot + idx
-                staged_idx_by_key[key] = s_idx
-                if key in pending_ram_keys:
-                    r_slot = pending_ram_keys.pop(key)
-                    src = self.ram_tier[r_slot]
-                    ram_slots_read.append(r_slot)
-                elif key in evicted_pending_ram:
-                    src = evicted_pending_ram.pop(key)
-                elif key in prefetched:
-                    src = prefetched[key]
-                else:
-                    src = demand_bufs[key]
+                src = self.ram_tier[ram_source[key]] if key in ram_source else host_rows[key]
                 chunk_sources.append((s_idx, src))
                 eval_batches.append((self.staging[s_idx], rows, weights))
 
@@ -866,14 +818,11 @@ class ResidencyManager:
                 assert self._copy_stream is not None and compute_stream is not None
                 if self._conveyor_compute_recorded[buf_idx]:
                     self._copy_stream.wait_event(self._conveyor_compute_done[buf_idx])
-                if ram_slots_read and self._ram_d2h_recorded and self._ram_d2h_done is not None:
-                    self._copy_stream.wait_event(self._ram_d2h_done)
                 with torch.cuda.stream(self._copy_stream):
                     for s_idx, cpu_src in chunk_sources:
                         self.staging[s_idx].copy_(cpu_src, non_blocking=True)
                     self._conveyor_h2d_done[buf_idx].record(self._copy_stream)
                     self._conveyor_h2d_recorded[buf_idx] = True
-                    self._mark_ram_reads(ram_slots_read)
                 compute_stream.wait_event(self._conveyor_h2d_done[buf_idx])
             else:
                 for s_idx, cpu_src in chunk_sources:
@@ -885,21 +834,8 @@ class ResidencyManager:
                 )
             )
 
-            cur_pre_vram = dict(self._vram_pool.slots)
-            cur_pre_ram = dict(self._ram_pool.slots)
-            for key, _, _ in chunk:
-                score = self._record_access(key)
-                self._admit_miss_policy(key, score, self._access_seq)
-
-            for pkey, old_r_slot in list(pending_ram_keys.items()):
-                if self._ram_pool.slots.get(pkey) != old_r_slot:
-                    if self._is_cuda and self._ram_d2h_recorded and self._ram_d2h_done is not None:
-                        self._ram_d2h_done.synchronize()
-                        self._ram_d2h_recorded = False
-                    evicted_pending_ram[pkey] = self.ram_tier[old_r_slot].clone()
-                    del pending_ram_keys[pkey]
-
-            self._sync_tier_transfers(cur_pre_vram, cur_pre_ram, staged_idx_by_key, demand_bufs, prefetched)
+            for (key, _, _), (s_idx, _) in zip(chunk, chunk_sources, strict=True):
+                self._admit_streamed(key, self.staging[s_idx], host_rows.get(key))
             if self._is_cuda:
                 assert compute_stream is not None
                 self._conveyor_compute_done[buf_idx].record(compute_stream)
@@ -907,23 +843,28 @@ class ResidencyManager:
             if num_bufs == 1 and chunk_idx + 1 < len(chunks):
                 next_io = submit_chunk_io(chunk_idx + 1)
 
+        self._seal_pins()
         if self._is_cuda and self._demand_copy_done is not None and any(self._conveyor_h2d_recorded):
             assert self._copy_stream is not None
             self._demand_copy_done.record(self._copy_stream)
             self._demand_copy_recorded = True
         return out_acc.to(hidden_states.dtype)
 
+    # -- lifecycle --------------------------------------------------------------------------------------------------
+
+    def _settle(self, *, record_stats: bool = True) -> None:
+        """Finish all pending admissions, reads and copies, so every RAM slot is free to reuse."""
+        self.admit_decode()
+        self._land_prefetch(record_stats=record_stats)
+        if self._is_cuda:
+            torch.cuda.synchronize(self.device)
+        self._release_holds()
+
     def reset(self) -> None:
-        self._drain_pending_prefetch(record_stats=False)
-        if self._is_cuda and self._copy_stream is not None:
-            torch.cuda.current_stream(self.device).wait_stream(self._copy_stream)
-        if self._is_cuda and self._ram_d2h_recorded and self._ram_d2h_done is not None:
-            self._ram_d2h_done.synchronize()
-            self._ram_d2h_recorded = False
+        """Start a new sequence: zero the statistics, keep the cache warm."""
+        self._settle(record_stats=False)
         self._conveyor_h2d_recorded = [False, False]
         self._conveyor_compute_recorded = [False, False]
-        self._decode_admission = None
-        self._wait_ram_reads()
         self.vram_hits = 0
         self.ram_hits = 0
         self.nvme_misses = 0
@@ -931,16 +872,15 @@ class ResidencyManager:
         self.prefetch_hits = 0
 
     def clear_cache(self) -> None:
-        self._drain_pending_prefetch(record_stats=False)
-        self._wait_ram_reads()
-        self._vram_pool.clear()
-        self._ram_pool.clear()
-        self._freq.clear()
-        self._last_seq.clear()
-        self._access_seq = 0
+        self._settle(record_stats=False)
+        self._vram.clear()
+        self._vram_free = list(reversed(range(self.vram_bank.shape[0])))
+        self._ram.clear()
+        self._prefetched.clear()
+        self._score[:] = 0.0
+        self._increment = 1.0
 
     def close(self) -> None:
-        self._drain_pending_prefetch(record_stats=False)
+        self._land_prefetch(record_stats=False)
         if self._is_cuda:
             torch.cuda.synchronize(self.device)
-        return

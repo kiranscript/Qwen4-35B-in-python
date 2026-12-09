@@ -2289,7 +2289,6 @@ def _worker_tier2(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy="lfu",
             prefetch=True,
         ) as engine,
     ):
@@ -2644,7 +2643,6 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
             residency=residency,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
@@ -3042,7 +3040,6 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
@@ -3145,7 +3142,7 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
                 nonlocal corrupted_slot_info
                 assert res_mgr is not None
                 for eid in expert_ids:
-                    slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
+                    slot_id = res_mgr.vram_resident.get((layer_idx, int(eid)))
                     if slot_id is not None:
                         # Flip quantized payload nibbles in the first gate blocks of an active slot (keeps FP16
                         # scales finite). The gate matrix starts head_offset bytes into the slot.
@@ -3219,8 +3216,7 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     if corrupted_slot_info is not None:
         gate["corrupted_slot"] = corrupted_slot_info
 
-    gate["variant"] = f"{args.cache_policy}_prefetch_{'on' if prefetch else 'off'}"
-    gate["cache_policy"] = args.cache_policy
+    gate["variant"] = f"prefetch_{'on' if prefetch else 'off'}"
     gate["prefetch"] = prefetch
     gate["prompt_kind"] = meta.get("prompt_kind", "random")
     gate["use_triton_ref"] = meta.get("use_triton_ref", True)
@@ -3272,7 +3268,6 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
@@ -3670,7 +3665,7 @@ def _run_tier3_suite(
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
-    all_variants = (("lfu", True), ("lfu", False), ("lru", True), ("lru", False))
+    all_variants = (True, False)  # Lookahead prefetch on / off
 
     def _run_tier3_pass(
         *,
@@ -3678,7 +3673,7 @@ def _run_tier3_suite(
         prompt_kind: str,
         use_triton_ref: bool,
         capture_topk: bool,
-        variants: Sequence[tuple[str, bool]],
+        variants: Sequence[bool],
     ) -> dict[str, Any]:
         ref_logits = work_dir / f"tier3_{tag}_ref.f32"
         ref_meta = work_dir / f"tier3_{tag}_meta.json"
@@ -3733,8 +3728,8 @@ def _run_tier3_suite(
         peak_vram = 0
         peak_rss = 0
 
-        for policy, prefetch in variants:
-            vname = f"{policy}_prefetch_{'on' if prefetch else 'off'}"
+        for prefetch in variants:
+            vname = f"prefetch_{'on' if prefetch else 'off'}"
             out_json = work_dir / f"tier3-{tag}-{vname}.json"
             chk_args = [
                 "--worker",
@@ -3747,8 +3742,6 @@ def _run_tier3_suite(
                 str(ref_meta),
                 "--max-context",
                 str(max_context),
-                "--cache-policy",
-                policy,
                 "--out-json",
                 str(out_json),
             ]
@@ -3830,9 +3823,9 @@ def _run_tier3_suite(
         prompt_kind="random",
         use_triton_ref=False,
         capture_topk=True,
-        variants=(("lfu", True),),
+        variants=(True,),
     )
-    pt_check = pt_suite["variants"]["lfu_prefetch_on"]
+    pt_check = pt_suite["variants"]["prefetch_on"]
 
     failures = list(rand_suite["failures"])
     for fmsg in real_suite["failures"]:
@@ -3895,7 +3888,7 @@ def _run_qwen4_timed_suite(
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    def _invoke(tag: str, *, mode: str, policy: str, prefetch: bool, include_depth: bool) -> dict[str, Any]:
+    def _invoke(tag: str, *, mode: str, prefetch: bool, include_depth: bool) -> dict[str, Any]:
         out_json = work_dir / f"qwen4-{tag}.json"
         w_args = [
             "--worker",
@@ -3904,8 +3897,6 @@ def _run_qwen4_timed_suite(
             str(model_path),
             "--mode",
             mode,
-            "--cache-policy",
-            policy,
             "--max-context",
             str(max_context),
             "--reps",
@@ -3938,15 +3929,13 @@ def _run_qwen4_timed_suite(
             )
         return json.loads(out_json.read_text(encoding="utf-8"))
 
-    cold = _invoke("cold", mode="cold", policy="lfu", prefetch=True, include_depth=True)
-    warm_primary = _invoke("lfu-prefetch-on", mode="warm", policy="lfu", prefetch=True, include_depth=True)
+    cold = _invoke("cold", mode="cold", prefetch=True, include_depth=True)
+    warm_primary = _invoke("prefetch-on", mode="warm", prefetch=True, include_depth=True)
     cells = {**cold, **warm_primary}
 
     ablations: dict[str, Any] = {
-        "lfu_prefetch_on": warm_primary,
-        "lfu_prefetch_off": _invoke("lfu-prefetch-off", mode="warm", policy="lfu", prefetch=False, include_depth=False),
-        "lru_prefetch_on": _invoke("lru-prefetch-on", mode="warm", policy="lru", prefetch=True, include_depth=False),
-        "lru_prefetch_off": _invoke("lru-prefetch-off", mode="warm", policy="lru", prefetch=False, include_depth=False),
+        "prefetch_on": warm_primary,
+        "prefetch_off": _invoke("prefetch-off", mode="warm", prefetch=False, include_depth=False),
     }
     return cells, ablations
 
@@ -4178,7 +4167,6 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tier3-depth", type=int, default=2048)
     parser.add_argument("--vram-cache-mb", type=float, default=None)
     parser.add_argument("--ram-cache-mb", type=float, default=None)
-    parser.add_argument("--cache-policy", choices=("lfu", "lru"), default="lfu")
     parser.add_argument("--no-prefetch", action="store_true")
     parser.add_argument("--include-depth-cells", action="store_true")
     parser.add_argument("--mode", choices=("cold", "warm"), default="warm")

@@ -99,7 +99,6 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
             device="cpu",
             vram_cache_mb=0.25,
             ram_cache_mb=0.35,
-            cache_policy="lfu",
         )
         expected_slot_bytes = _slot_bytes(cfg)
         assert mgr_explicit.layout.slot_bytes == expected_slot_bytes
@@ -107,7 +106,9 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
         assert mgr_explicit.vram_slots == int(0.25 * 1024 * 1024) // expected_slot_bytes
         assert mgr_explicit.ram_slots == int(0.35 * 1024 * 1024) // expected_slot_bytes
         assert mgr_explicit.staging_slots >= cfg.num_experts_per_tok
-        assert mgr_explicit.vram_bank.shape == (mgr_explicit.vram_slots, expected_slot_bytes)
+        assert mgr_explicit.spare_slots == 2 * cfg.num_experts_per_tok
+        # The VRAM bank is its cached slots plus its Spare slots.
+        assert mgr_explicit.vram_bank.shape == (mgr_explicit.vram_slots + mgr_explicit.spare_slots, expected_slot_bytes)
         assert mgr_explicit.ram_tier.shape == (mgr_explicit.ram_slots, expected_slot_bytes)
         assert mgr_explicit.staging.shape == (mgr_explicit.staging_slots, expected_slot_bytes)
         assert mgr_explicit.vram_bank.dtype == torch.uint8
@@ -121,21 +122,22 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
             device="cpu",
             vram_cache_mb=0,
             ram_cache_mb=0,
-            cache_policy="lru",
             prefetch=False,
         )
         assert mgr_zero.vram_slots == 0
-        assert mgr_zero.ram_slots == 0
-        assert mgr_zero.vram_bank.shape == (0, expected_slot_bytes)
-        assert mgr_zero.ram_tier.shape == (0, expected_slot_bytes)
+        # SSD reads land in the RAM tier, so it never has fewer slots than one route needs.
+        assert mgr_zero.ram_slots == cfg.num_experts_per_tok
+        assert mgr_zero.vram_bank.shape == (mgr_zero.spare_slots, expected_slot_bytes)
+        assert mgr_zero.ram_tier.shape == (cfg.num_experts_per_tok, expected_slot_bytes)
         assert mgr_zero.staging.shape[0] >= cfg.num_experts_per_tok
         assert mgr_zero.prefetch is False
 
         # 2. Auto-sizing from mocked free VRAM & MemAvailable minus reserves, capped at total model experts
         staging_bytes = mgr_explicit.staging_slots * expected_slot_bytes
-        vram_budget = DEFAULT_VRAM_RESERVE_BYTES + staging_bytes + 5 * expected_slot_bytes + 123
-        ram_bounce = (3 * mgr_explicit.staging_slots) * expected_slot_bytes
-        ram_budget = DEFAULT_RAM_RESERVE_BYTES + ram_bounce + 7 * expected_slot_bytes + 99
+        spare_bytes = mgr_explicit.spare_slots * expected_slot_bytes
+        vram_budget = DEFAULT_VRAM_RESERVE_BYTES + staging_bytes + spare_bytes + 5 * expected_slot_bytes + 123
+        ram_landing = mgr_explicit.staging_slots * expected_slot_bytes
+        ram_budget = DEFAULT_RAM_RESERVE_BYTES + ram_landing + 7 * expected_slot_bytes + 99
         mgr_budget = ResidencyManager(
             cfg,
             offsets,
@@ -157,7 +159,7 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
             ram_budget_bytes=DEFAULT_RAM_RESERVE_BYTES - 1024,
         )
         assert mgr_below.vram_slots == 0
-        assert mgr_below.ram_slots == 0
+        assert mgr_below.ram_slots == cfg.num_experts_per_tok
 
         # Huge available memory is capped at total_model_experts (4 * 4 = 16)
         mgr_capped = ResidencyManager(
@@ -172,8 +174,8 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
         assert mgr_capped.ram_slots == 16
 
         # Invalid configuration fails fast
-        with pytest.raises(ValueError, match="cache_policy"):
-            ResidencyManager(cfg, offsets, reader, cache_policy="fifo")
+        with pytest.raises(TypeError):
+            ResidencyManager(cfg, offsets, reader, cache_policy="lru")  # type: ignore[call-arg]
         with pytest.raises(ValueError, match="vram_cache_mb"):
             ResidencyManager(cfg, offsets, reader, vram_cache_mb=-1.0)
         with pytest.raises(ValueError, match="ram_cache_mb"):
@@ -181,7 +183,7 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
 
         if torch.cuda.is_available():
             # Live mem_get_info & /proc/meminfo path + pinned RAM tier on CUDA
-            fake_free = DEFAULT_VRAM_RESERVE_BYTES + staging_bytes + 6 * expected_slot_bytes
+            fake_free = DEFAULT_VRAM_RESERVE_BYTES + staging_bytes + spare_bytes + 6 * expected_slot_bytes
             monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (fake_free, 4096 * 1024**2))
             mgr_cuda = ResidencyManager(cfg, offsets, reader, device="cuda")
             assert mgr_cuda.vram_bank.is_cuda
@@ -244,138 +246,35 @@ def _build_expert_file(
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Path, device: str) -> None:
+def test_decoding_works_with_no_vram_bank_and_a_minimal_ram_tier(tmp_path: Path, device: str) -> None:
     from qwen4_ssd.residency import ResidencyManager
 
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
     exp_path = tmp_path / "experts.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=31415)
-
-    gen = torch.Generator(device="cpu").manual_seed(99)
-    x = (torch.randn((1, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.5).to(
+    x = (torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(99)) * 0.5).to(
         device=device, dtype=torch.bfloat16
     )
     weights = torch.tensor([[0.65, 0.35]], device=device, dtype=torch.float32)
-    ref_l0 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[0]]
-    ref_l1 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[1]]
-
-    slot_bytes = _slot_bytes(cfg)
-    two_slots_mb = (2 * slot_bytes + 1) / (1024 * 1024)
+    ids0 = torch.tensor([[0, 1]], device=device, dtype=torch.long)
+    ids1 = torch.tensor([[0, 5]], device=device, dtype=torch.long)
+    ref0 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[0]]
+    ref1 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[1]]
+    slot_mb = (_slot_bytes(cfg) + 1) / (1024 * 1024)
 
     with open_block_reader(exp_path) as reader:
-        # 1. LFU-with-decay: cold 1-shot misses use staging without evicting hot VRAM residents
-        mgr_lfu = ResidencyManager(
-            cfg,
-            offsets,
-            reader,
-            device=device,
-            vram_cache_mb=two_slots_mb,
-            ram_cache_mb=two_slots_mb,
-            cache_policy="lfu",
-            prefetch=False,
-        )
-        assert mgr_lfu.vram_slots == 2 and mgr_lfu.ram_slots == 2
-
-        hot_ids = torch.tensor([[0, 1]], device=device, dtype=torch.long)
-        for _ in range(2):
-            out = execute_decode(mgr_lfu, 0, x, hot_ids, weights, QuantType.Q4_1)
-            exp = ref_moe(x, ref_l0, hot_ids, weights).to(x.dtype)
-            torch.testing.assert_close(out, exp, rtol=0, atol=1e-2)
-        assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (2, 0, 2)
-
-        # Cold 1-shot misses (2, 3) bypass VRAM eviction via Staging and land in RAM tier
-        cold_ids = torch.tensor([[2, 3]], device=device, dtype=torch.long)
-        out_cold = execute_decode(mgr_lfu, 0, x, cold_ids, weights, QuantType.Q4_1)
-        torch.testing.assert_close(out_cold, ref_moe(x, ref_l0, cold_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
-        assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (2, 0, 4)
-
-        # Hot experts (0, 1) are STILL VRAM hits!
-        execute_decode(mgr_lfu, 0, x, hot_ids, weights, QuantType.Q4_1)
-        assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (4, 0, 4)
-
-        # Cold experts (2, 3) are in RAM tier (next access hits RAM, still below hot freq=3 so no VRAM eviction)
-        execute_decode(mgr_lfu, 0, x, cold_ids, weights, QuantType.Q4_1)
-        assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (4, 2, 4)
-        execute_decode(mgr_lfu, 0, x, hot_ids, weights, QuantType.Q4_1)
-        assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (6, 2, 4)  # hot freq=4, cold freq=2
-
-        # Access (2, 3) 4 more times: on 3rd access freq=5 > 4 promotes both to VRAM
-        # (demoting (0, 1) to RAM tier), and the 4th access hits VRAM directly.
-        for _ in range(4):
-            execute_decode(mgr_lfu, 0, x, cold_ids, weights, QuantType.Q4_1)
-        assert mgr_lfu.vram_hits == 8
-        prev_ram = mgr_lfu.ram_hits
-        execute_decode(mgr_lfu, 0, x, hot_ids, weights, QuantType.Q4_1)
-        assert mgr_lfu.ram_hits == prev_ram + 2
-
-        # 2. LRU: cold 1-shot miss immediately evicts LRU VRAM resident to RAM tier
-        mgr_lru = ResidencyManager(
-            cfg,
-            offsets,
-            reader,
-            device=device,
-            vram_cache_mb=two_slots_mb,
-            ram_cache_mb=two_slots_mb,
-            cache_policy="lru",
-            prefetch=False,
-        )
-        execute_decode(mgr_lru, 0, x, hot_ids, weights, QuantType.Q4_1)
-        execute_decode(mgr_lru, 0, x, hot_ids, weights, QuantType.Q4_1)
-        assert (mgr_lru.vram_hits, mgr_lru.ram_hits, mgr_lru.nvme_misses) == (2, 0, 2)
-
-        # Single access to (1, 0) mixing Q4_0 layer and (0, 2) Q4_1 layer evicts LRU VRAM slot (0, 0) -> RAM
-        one_miss = torch.tensor([[2, 1]], device=device, dtype=torch.long)
-        out_mix = execute_decode(mgr_lru, 0, x, one_miss, weights, QuantType.Q4_1)
-        torch.testing.assert_close(out_mix, ref_moe(x, ref_l0, one_miss, weights).to(x.dtype), rtol=0, atol=1e-2)
-        assert (mgr_lru.vram_hits, mgr_lru.ram_hits, mgr_lru.nvme_misses) == (3, 0, 3)
-
-        # Accessing (0, 0) now hits RAM (was evicted by LRU), while (0, 2) hits VRAM!
-        check_evicted = torch.tensor([[0, 2]], device=device, dtype=torch.long)
-        execute_decode(mgr_lru, 0, x, check_evicted, weights, QuantType.Q4_1)
-        assert mgr_lru.ram_hits == 1
-        assert mgr_lru.vram_hits == 4
-
-        # Cross-layer Q4_0 execution in the same global pool
-        l1_ids = torch.tensor([[0, 5]], device=device, dtype=torch.long)
-        out_l1 = execute_decode(mgr_lru, 1, x, l1_ids, weights, QuantType.Q4_0)
-        torch.testing.assert_close(out_l1, ref_moe(x, ref_l1, l1_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
-
-        # 3. LFU periodic decay ages out stale hot entries
-        mgr_decay = ResidencyManager(
-            cfg,
-            offsets,
-            reader,
-            device=device,
-            vram_cache_mb=two_slots_mb,
-            ram_cache_mb=0,
-            cache_policy="lfu",
-            prefetch=False,
-            lfu_decay_interval=4,
-        )
-        execute_decode(mgr_decay, 0, x, hot_ids, weights, QuantType.Q4_1)
-        execute_decode(mgr_decay, 0, x, hot_ids, weights, QuantType.Q4_1)
-        for _ in range(4):
-            execute_decode(mgr_decay, 0, x, cold_ids, weights, QuantType.Q4_1)
-        before_hits = mgr_decay.vram_hits
-        execute_decode(mgr_decay, 0, x, cold_ids, weights, QuantType.Q4_1)
-        assert mgr_decay.vram_hits == before_hits + 2
-
-        # 4. Zero-slot fallbacks (vram=0 / ram=0 / both=0)
-        for v_mb, r_mb in ((0.0, two_slots_mb), (two_slots_mb, 0.0), (0.0, 0.0)):
-            mgr_z = ResidencyManager(
-                cfg,
-                offsets,
-                reader,
-                device=device,
-                vram_cache_mb=v_mb,
-                ram_cache_mb=r_mb,
-                prefetch=False,
+        # Whatever is asked for, a Spare slot runs the expert, and the RAM tier always has a route's worth of slots.
+        for v_mb, r_mb in ((0.0, 2 * slot_mb), (2 * slot_mb, 0.0), (0.0, 0.0)):
+            mgr = ResidencyManager(
+                cfg, offsets, reader, device=device, vram_cache_mb=v_mb, ram_cache_mb=r_mb, prefetch=False
             )
+            assert mgr.ram_slots >= cfg.num_experts_per_tok
             for _ in range(2):
-                o0 = execute_decode(mgr_z, 0, x, hot_ids, weights, QuantType.Q4_1)
-                o1 = execute_decode(mgr_z, 1, x, l1_ids, weights, QuantType.Q4_0)
-                torch.testing.assert_close(o0, ref_moe(x, ref_l0, hot_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
-                torch.testing.assert_close(o1, ref_moe(x, ref_l1, l1_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
+                o0 = execute_decode(mgr, 0, x, ids0, weights, QuantType.Q4_1)
+                o1 = execute_decode(mgr, 1, x, ids1, weights, QuantType.Q4_0)
+                torch.testing.assert_close(o0, ref_moe(x, ref0, ids0, weights).to(x.dtype), rtol=0, atol=1e-2)
+                torch.testing.assert_close(o1, ref_moe(x, ref1, ids1, weights).to(x.dtype), rtol=0, atol=1e-2)
+            mgr.close()
 
 
 def _build_tiny_tier3_gguf(
@@ -622,19 +521,17 @@ def _build_tiny_tier3_gguf(
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-@pytest.mark.parametrize("cache_policy", ["lfu", "lru"])
 @pytest.mark.parametrize(
     "cache_caps_mb", [(0.08, 0.08), (0.0, 0.08), (1.0, 1.0)], ids=["tiny_evict", "zero_vram", "full"]
 )
 def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
     tmp_path: Path,
     device: str,
-    cache_policy: str,
     cache_caps_mb: tuple[float, float],
 ) -> None:
     from qwen4_ssd import Engine, load_gguf
 
-    gguf_path = tmp_path / f"tier3_{device}_{cache_policy}.gguf"
+    gguf_path = tmp_path / f"tier3_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=5150, num_experts=6, top_k=2)
 
     prompt = [5, 17, 2, 29, 41, 7]
@@ -652,7 +549,6 @@ def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
             residency=True,
             vram_cache_mb=vram_mb,
             ram_cache_mb=ram_mb,
-            cache_policy=cache_policy,
             prefetch=False,
         ) as fast_engine,
     ):
@@ -724,18 +620,16 @@ def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
 # Lookahead predictions come out of the decode graphs, so only CUDA decodes with prefetch.
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="decoding replays CUDA graphs")
 @pytest.mark.parametrize("device", ["cuda"])
-@pytest.mark.parametrize("cache_policy", ["lfu", "lru"])
-@pytest.mark.parametrize("cache_caps_mb", [(0.08, 0.08), (0.0, 0.08)], ids=["tiny_evict", "zero_vram"])
+@pytest.mark.parametrize("cache_caps_mb", [(0.08, 1.0), (0.0, 1.0)], ids=["tiny_evict", "zero_vram"])
 def test_lookahead_prefetch_tier3_parity_and_qd_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device: str,
-    cache_policy: str,
     cache_caps_mb: tuple[float, float],
 ) -> None:
     from qwen4_ssd import Engine, load_gguf
 
-    gguf_path = tmp_path / f"tier3_prefetch_{device}_{cache_policy}.gguf"
+    gguf_path = tmp_path / f"tier3_prefetch_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=8282, num_experts=10, top_k=4)
 
     prompt = [5, 17, 2, 29, 41, 7]
@@ -753,7 +647,6 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
             residency=True,
             vram_cache_mb=vram_mb,
             ram_cache_mb=ram_mb,
-            cache_policy=cache_policy,
             prefetch=True,
         ) as fast_engine,
     ):
@@ -826,7 +719,7 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
             reader,
             device="cpu",
             vram_cache_mb=0.0,
-            ram_cache_mb=0.0,
+            ram_cache_mb=6 * (_slot_bytes(cfg) + 1) / (1024 * 1024),
             prefetch=True,
         )
         submit_sizes: list[int] = []
@@ -883,13 +776,14 @@ def test_nvme_reads_land_in_slots_in_the_disk_layout_at_the_layers_head_offset(t
 
         for layer, head in heads.items():
             keys = [(layer, 0), (layer, 5)]
-            slots = mgr._read_experts(keys)
-            for key in keys:
+            slots = mgr.resolve_decode(layer, [key[1] for key in keys])  # misses are read into Spare slots
+            for key, slot in zip(keys, slots, strict=True):
                 loc = model.expert_offsets[key]
-                gate, up, down = mgr.layout.matrices(slots[key], head, loc.down_quant_type)
+                gate, up, down = mgr.layout.matrices(mgr.vram_bank[slot], head, loc.down_quant_type)
                 assert bytes(gate.numpy()) == raw[loc.gate_offset : loc.gate_offset + loc.gate_bytes]
                 assert bytes(up.numpy()) == raw[loc.up_offset : loc.up_offset + loc.up_bytes]
                 assert bytes(down.numpy()) == raw[loc.down_offset : loc.down_offset + loc.down_bytes]
+            mgr.admit_decode()
 
 
 def test_meminfo_q4_0_layout_load_gguf_residency_flag_and_warm_reset(tmp_path: Path) -> None:
@@ -1091,31 +985,6 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
                 mgr_i.close()
 
 
-def test_lfu_ram_hit_stays_evictable_when_an_earlier_route_needs_a_ram_slot(tmp_path: Path) -> None:
-    from qwen4_ssd.residency import ResidencyManager
-
-    cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
-    exp_path = tmp_path / "ram_heap.bin"
-    offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=4242)
-    slot_bytes = _slot_bytes(cfg)
-    one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
-    x = torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(1)) * 0.5
-
-    with open_block_reader(exp_path) as reader:
-        mgr = ResidencyManager(
-            cfg, offsets, reader, device="cpu", vram_cache_mb=one_slot_mb, ram_cache_mb=one_slot_mb, prefetch=False
-        )
-        for _ in range(5):  # expert 0 becomes the hot VRAM resident
-            execute_decode(mgr, 0, x, torch.tensor([[0]]), torch.ones((1, 1)), QuantType.Q4_1)
-        execute_decode(mgr, 0, x, torch.tensor([[1]]), torch.ones((1, 1)), QuantType.Q4_1)
-
-        # NVMe miss 2 is routed before RAM hit 1 and asks for the only RAM slot.
-        ids, weights = torch.tensor([[2, 1]]), torch.tensor([[0.6, 0.4]])
-        out = execute_decode(mgr, 0, x, ids, weights, QuantType.Q4_1)
-        torch.testing.assert_close(out, ref_moe(x, ref_experts[0], ids, weights).to(x.dtype), rtol=0, atol=1e-2)
-        assert mgr.ram_hits == 1
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs asynchronous host-to-GPU copies")
 @pytest.mark.parametrize("use_oracle", [False, True])
 def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
@@ -1126,34 +995,24 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
     exp_path = tmp_path / "ram_race.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=5151)
-    slot_bytes = _slot_bytes(cfg)
-    one_slot_mb = (slot_bytes + 1) / (1024 * 1024)
     x = (torch.randn((1, cfg.hidden_size), generator=torch.Generator().manual_seed(2)) * 0.5).cuda()
     ref_l0 = [(g.to("cuda"), u.to("cuda"), d.to("cuda")) for g, u, d in ref_experts[0]]
 
     with open_block_reader(exp_path) as reader:
-        # No VRAM bank and one LRU RAM slot: routing [1, 2] reads expert 1 from the slot that expert 2 then takes.
-        mgr = ResidencyManager(
-            cfg,
-            offsets,
-            reader,
-            device="cuda",
-            vram_cache_mb=0.0,
-            ram_cache_mb=one_slot_mb,
-            cache_policy="lru",
-            prefetch=False,
-        )
+        # No VRAM bank and a RAM tier of exactly one route (two slots): routing [3, 4] needs the slots that the GPU is
+        # still copying experts 1 and 2 out of, so the cache must wait for those copies instead of overwriting them.
+        mgr = ResidencyManager(cfg, offsets, reader, device="cuda", vram_cache_mb=0.0, ram_cache_mb=0.0, prefetch=False)
+        assert mgr.ram_slots == 2
         if use_oracle:
             eager(mgr)
-        one = torch.ones((1, 1), device="cuda")
-        execute_decode(mgr, 0, x, torch.tensor([[1]], device="cuda"), one, QuantType.Q4_1)
-        ids = torch.tensor([[1, 2]])
         weights = torch.tensor([[0.6, 0.4]])
-        torch.cuda.synchronize()
-        torch.cuda._sleep(500_000_000)  # hold the GPU so the host runs far ahead of the copy
-        out = execute_decode(mgr, 0, x, ids, weights, QuantType.Q4_1)
-        expected = ref_moe(x, ref_l0, ids.cuda(), weights.cuda()).to(x.dtype)
-        torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
+        for ids in ([1, 2], [1, 2], [3, 4], [1, 2]):
+            idx = torch.tensor([ids])
+            torch.cuda.synchronize()
+            torch.cuda._sleep(500_000_000)  # hold the GPU so the host runs far ahead of the copies
+            out = execute_decode(mgr, 0, x, idx.cuda(), weights.cuda(), QuantType.Q4_1)
+            expected = ref_moe(x, ref_l0, idx.cuda(), weights.cuda()).to(x.dtype)
+            torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
         mgr.close()
 
 

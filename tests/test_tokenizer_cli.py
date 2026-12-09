@@ -784,7 +784,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
     assert parsed.top_p == 1.0
     assert parsed.top_k == 0
     assert parsed.seed == 0
-    assert parsed.cache_policy == "lfu"
     assert parsed.max_tokens == 256
 
     err_unverified = io.StringIO()
@@ -801,7 +800,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
         with load_gguf(gguf_path, device=device, expected_sha256=digest) as ref_model, Engine(
             ref_model,
             max_seq_len=ref_model.config.max_position_embeddings,
-            cache_policy="lru",
             prefetch=False,
         ) as ref_engine:
             assert ref_model.dtype == torch.float32
@@ -835,8 +833,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
                 "0.1",
                 "--ram-cache-mb",
                 "0.1",
-                "--cache-policy",
-                "lru",
                 "--no-prefetch",
                 "--sha256",
                 digest,
