@@ -545,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="How many of the top predicted experts of the next layer Lookahead prefetch reads "
-        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 5).",
+        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 6).",
     )
     generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")

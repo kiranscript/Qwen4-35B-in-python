@@ -27,7 +27,7 @@ How the simpler cache works (#23):
 
 ## Amended (2026-12-09): Lookahead prefetch (#24)
 
-Lookahead prefetch reads the top `prefetch_k` (default `DEFAULT_PREFETCH_K` = 5, never more than a token's routes) of the experts that layer `L + 1`'s router predicts from layer `L`'s output, which the decode graph copies to the host.
+Lookahead prefetch reads the top `prefetch_k` (default `DEFAULT_PREFETCH_K` = 6, chosen by the #25 sweep, never more than a token's routes) of the experts that layer `L + 1`'s router predicts from layer `L`'s output, which the decode graph copies to the host.
 
 - Layer `L`'s own SSD reads are submitted first, then the missing guesses, so a guess never queues ahead of a demand read and cannot evict a RAM entry layer `L` is about to hit (those are held from the moment the layer chooses them).
 - Each guess is its own read group. A layer waits only for the guesses it uses; a wrong guess finishes in the background and stays as an ordinary RAM entry with a zero score, the first to be evicted.

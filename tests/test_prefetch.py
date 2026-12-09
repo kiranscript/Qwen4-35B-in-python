@@ -212,10 +212,10 @@ def test_greedy_tokens_match_when_a_tiny_ram_tier_forces_slot_reuse_during_prefe
     assert engine.stats().prefetch_issued > 0
 
 
-def test_prefetch_k_is_a_named_setting_with_a_default_of_five(tmp_path: Path) -> None:
+def test_prefetch_k_is_a_named_setting_with_a_default_of_six(tmp_path: Path) -> None:
     from qwen4_ssd import residency
 
-    assert residency.DEFAULT_PREFETCH_K == 5
+    assert residency.DEFAULT_PREFETCH_K == 6
     mgr, reader = _manager(tmp_path, ram_slots=3)
     try:
         assert mgr.prefetch_k == 2, "k is capped at the routes of a token (2 in the Tiny config)"

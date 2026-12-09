@@ -29,7 +29,7 @@ from bench.headline import (
 
 Setting = tuple[float, int]
 
-# One setting at a time around the engine defaults (half-life 8 tokens, k 5): four half-lives at k 5, then three k's.
+# One setting at a time: four half-lives at k 5, then three k values at half-life 8 (the defaults are in the list).
 DEFAULT_SETTINGS: tuple[Setting, ...] = (
     (8.0, 5),
     (4.0, 5),

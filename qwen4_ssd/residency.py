@@ -34,7 +34,7 @@ DEFAULT_SPARE_SLOTS_PER_ROUTE = 2
 DEFAULT_DECAY_HALF_LIFE_TOKENS = 8.0
 # Lookahead prefetch reads this many of the top predicted experts of the next layer (#25 tunes it). Precision by rank,
 # measured on real traces: 0.97, 0.92, 0.87, 0.79, 0.69, 0.60, 0.50, 0.38. Never more than the model's routes per token.
-DEFAULT_PREFETCH_K = 5
+DEFAULT_PREFETCH_K = 6
 _RESCALE_ABOVE = 2.0**200
 
 ExpertKey = tuple[int, int]
