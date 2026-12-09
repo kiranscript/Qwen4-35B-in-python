@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import gc
 import time
 from pathlib import Path
 
@@ -260,6 +261,7 @@ def test_pinned_aligned_buffer_pins_the_requested_size_not_the_next_power_of_two
             return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 1024
 
     torch.zeros(1, device="cuda")
+    gc.collect()  # memory freed by garbage from earlier tests must not land inside the measured window
     before = rss_mib()
     with AlignedBuffer(20 << 20, pin_memory=True) as buf:  # 20 MiB; PyTorch's allocator would pin 32 MiB
         grown = rss_mib() - before
