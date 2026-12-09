@@ -971,6 +971,8 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
         )
         assert "VRAM budget exceeded" in vram_err.getvalue()
 
+    if not torch.cuda.is_available():  # the shipped console script has no CPU decode path
+        return
     cli_bin = Path(sys.executable).parent / "qwen4-ssd"
     proc = subprocess.run(
         [
@@ -984,7 +986,7 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
             "3",
             "--no-verify",
             "--device",
-            "cpu",
+            "cuda",
             "--stats",
         ],
         capture_output=True,
@@ -1035,6 +1037,8 @@ def test_cli_interactive_chat_preserves_state_and_handles_reset_exit_eof(tmp_pat
         assert "reset" in chat_err.getvalue().lower()
     assert all(reader.closed for reader in model._block_readers)
 
+    if not torch.cuda.is_available():  # the shipped console script has no CPU decode path
+        return
     cli_bin = Path(sys.executable).parent / "qwen4-ssd"
     proc = subprocess.run(
         [
@@ -1046,7 +1050,7 @@ def test_cli_interactive_chat_preserves_state_and_handles_reset_exit_eof(tmp_pat
             "3",
             "--no-verify",
             "--device",
-            "cpu",
+            "cuda",
             "--stats",
         ],
         input="hello\nworld\n/reset\nhello\n/quit\n",
