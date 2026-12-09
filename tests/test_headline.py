@@ -99,6 +99,8 @@ def _fake_worker_payload(*, cap_bytes: int | None = 4352 * 1024**2) -> dict[str,
         "max_context": 4608,
         "n_tokens": 128,
         "cap_bytes": cap_bytes,
+        "decay_half_life": 8.0,
+        "prefetch_k": 5,
         "prompts": prompts,
     }
 
@@ -216,3 +218,52 @@ def test_worker_never_asks_the_loader_to_skip_verification_of_a_pinned_file(
         measure_prompts(pinned, prompts=[], n_tokens=1, max_context=64, device="cpu")
 
     assert seen.get("verify") is not False
+
+
+# --- tunable cache settings (#25) -------------------------------------------------------------------
+
+
+def test_command_passes_decay_half_life_and_prefetch_k_to_the_worker(tmp_path: Path) -> None:
+    rc, _, runner, _ = _run(tmp_path, "--decay-half-life", "12.5", "--prefetch-k", "3")
+
+    assert rc == 0
+    (argv,) = runner.calls
+    assert argv[argv.index("--decay-half-life") + 1] == "12.5"
+    assert argv[argv.index("--prefetch-k") + 1] == "3"
+
+
+def test_command_leaves_the_engine_defaults_alone_when_the_options_are_absent(tmp_path: Path) -> None:
+    _, _, runner, _ = _run(tmp_path)
+
+    (argv,) = runner.calls
+    assert "--decay-half-life" not in argv and "--prefetch-k" not in argv
+
+
+def test_report_records_the_cache_settings_the_worker_ran_with(tmp_path: Path) -> None:
+    payload = {**_fake_worker_payload(), "decay_half_life": 12.5, "prefetch_k": 3}
+    _, report, _, _ = _run(tmp_path, "--decay-half-life", "12.5", "--prefetch-k", "3", payload=payload)
+
+    assert report is not None
+    assert report["decay_half_life"] == 12.5 and report["prefetch_k"] == 3
+
+
+def test_worker_gives_the_engine_the_requested_half_life_and_prefetch_k(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import qwen4_ssd.engine as engine_mod
+
+    seen: dict[str, Any] = {}
+
+    def spy_engine(model: Any, **kwargs: Any) -> None:
+        seen.update(kwargs)
+        raise RuntimeError("stop after Engine")
+
+    monkeypatch.setattr(engine_mod, "Engine", spy_engine)
+    gguf = _tiny_gguf(tmp_path)
+    with pytest.raises(RuntimeError, match="stop after Engine"):
+        measure_prompts(
+            gguf, prompts=[], n_tokens=2, max_context=2048, device="cpu", verify=False,
+            decay_half_life=12.5, prefetch_k=3,
+        )  # fmt: skip
+
+    assert seen["decay_half_life"] == 12.5 and seen["prefetch_k"] == 3
