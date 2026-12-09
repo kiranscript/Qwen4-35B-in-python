@@ -270,7 +270,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--decay-half-life", type=float, default=None, help="Cache score half-life in tokens (default: the Engine's)."
     )
-    parser.add_argument("--prefetch-k", type=int, default=None, help="Lookahead prefetch width (default: the Engine's).")
+    parser.add_argument(
+        "--prefetch-k", type=int, default=None, help="Lookahead prefetch width (default: the Engine's)."
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--result-json", type=Path, default=None, help=argparse.SUPPRESS)
     return parser

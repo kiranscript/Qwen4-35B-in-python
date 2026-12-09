@@ -1017,7 +1017,9 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
         mgr.close()
 
 
-def test_default_ram_tier_fills_the_cgroup_cap_minus_the_reserve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_ram_tier_fills_the_cgroup_cap_minus_the_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import qwen4_ssd.residency as residency_mod
     from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager
 
@@ -1037,7 +1039,7 @@ def test_default_ram_tier_fills_the_cgroup_cap_minus_the_reserve(tmp_path: Path,
         monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: cap)
         assert ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0).ram_slots == 9
 
-        monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: None)  # no cap: a quarter of 6 GiB
+        monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: None)  # no cap: 1/4 of 6 GiB
         assert ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0).ram_slots == 32  # all experts
 
 
