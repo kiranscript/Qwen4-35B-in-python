@@ -730,16 +730,16 @@ def test_tier3_conveyor_prefill_parity_and_reset(
 
     with (
         eager(
-            load_gguf(gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False)
+            load_gguf(gguf_path, device=device, dtype=torch.float32, max_seq_len=64, verify=False)
         ) as ref_model,
-        Engine(ref_model, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref_engine,
+        Engine(ref_model, max_seq_len=64, kv_dtype=torch.float32, residency=False) as ref_engine,
         load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False
+            gguf_path, device=device, dtype=torch.float32, max_seq_len=64, verify=False
         ) as fast_model,
         Engine(
             fast_model,
             max_seq_len=64,
-            kv_dtype=torch.bfloat16,
+            kv_dtype=torch.float32,
             residency=True,
             vram_cache_mb=vram_mb,
             ram_cache_mb=ram_mb,
@@ -769,8 +769,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         all_ref = torch.cat(ref_logits, dim=0)
         all_fast = torch.cat(fast_logits, dim=0)
         assert torch.equal(all_fast.argmax(dim=-1), all_ref.argmax(dim=-1))
-        # Wider Tiny experts (whole 4 KiB pages) add a little more bf16 rounding noise than the old 1e-2 bound.
-        assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 3e-2
+        assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 1e-2
 
         # return_last_only=True matches prefill(...) [-1:] and subsequent decode_step outputs + reset determinism
         fast_engine.reset()
@@ -782,7 +781,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         for step_idx in range(decode_steps):
             f_step = fast_engine.decode_step(tok_last)
             assert int(f_step.argmax().item()) == int(ref_logits[1 + step_idx].argmax().item())
-            assert float((f_step.float() - ref_logits[1 + step_idx].float()).abs().max().item()) <= 3e-2
+            assert float((f_step.float() - ref_logits[1 + step_idx].float()).abs().max().item()) <= 1e-2
             tok_last = int(f_step.argmax().item())
 
         # Full reset determinism (when cache already warm or after reset)
@@ -792,7 +791,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         assert fast_engine.stats().nvme_misses == 0
         replay_pre = fast_engine.prefill(prompt, chunk_size=chunk_size)
         assert torch.equal(replay_pre.argmax(dim=-1), ref_pre.argmax(dim=-1))
-        assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 3e-2
+        assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 1e-2
 
 
 @pytest.mark.parametrize("device", DEVICES)

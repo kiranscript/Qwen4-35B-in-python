@@ -2136,8 +2136,11 @@ def _run_tier2_eval_pass(
     p_box = [0]
     offset_box = [0]
     orig_forwards: list[tuple[MoEBlock, Any]] = []
+    had_eager_attr = hasattr(model, "_eager_reference")
+    prev_eager = getattr(model, "_eager_reference", False)
 
     if llama_topk is not None:
+        _decode_eagerly(model)  # recorded CUDA graphs bypass mlp.forward, so forced replay needs eager decode
         for l_idx, layer in enumerate(model.layers):
             mlp = cast(MoEBlock, layer.mlp)
             orig_fwd = mlp.forward
@@ -2246,6 +2249,11 @@ def _run_tier2_eval_pass(
     finally:
         for mlp, orig_fwd in orig_forwards:
             mlp.forward = orig_fwd  # type: ignore[method-assign]
+        if llama_topk is not None:
+            if had_eager_attr:
+                model._eager_reference = prev_eager
+            elif hasattr(model, "_eager_reference"):
+                delattr(model, "_eager_reference")
 
     return npy_paths, disagreements, counts[0]
 
@@ -2646,6 +2654,8 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
             prefetch=prefetch,
         ) as engine,
     ):
+        if not residency or trace_layers:
+            _decode_eagerly(model)
         vocab_size = model.config.vocab_size
         expected_bytes = total_tokens * vocab_size * 4
         if len(ref_raw) != expected_bytes:
@@ -2925,6 +2935,7 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
         ) as model,
         Engine(model, max_seq_len=args.max_context, kv_dtype=torch.float32, residency=False) as engine,
     ):
+        _decode_eagerly(model)
         d0_tokens, d_long_prefix, d_long_decode = _build_tier3_sequences(
             model.config.vocab_size,
             model.config.eos_token_id,
@@ -3161,10 +3172,12 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
             orig_prefill = res_mgr.execute_prefill
 
             # Decoding picks slots in resolve_decode (graphs), or runs a one-token execute_prefill (the eager oracle).
-            def _corrupting_resolve(layer_idx: int, expert_ids: Sequence[int]) -> list[int]:
+            def _corrupting_resolve(
+                layer_idx: int, expert_ids: Sequence[int], predicted_next: Any = None
+            ) -> list[int]:
                 if not did_corrupt[0]:
                     _corrupt_one_hit(layer_idx, expert_ids)
-                return orig_resolve(layer_idx, expert_ids)
+                return orig_resolve(layer_idx, expert_ids, predicted_next)
 
             def _corrupting_prefill(
                 layer_idx: int, hidden_states: torch.Tensor, top_k_index: torch.Tensor, *rest: Any

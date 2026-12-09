@@ -1618,3 +1618,108 @@ def test_ac_power_online_reads_only_mains_supplies(tmp_path: Path) -> None:
     assert ac_power_online(tmp_path) is False
     (tmp_path / "AC1" / "online").write_text("1\n", encoding="utf-8")
     assert ac_power_online(tmp_path) is True
+
+
+def test_benchmark_tier2_replay_and_tier3_workers_work_on_cuda(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import numpy as np
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for CUDA-graph benchmark workers")
+
+    from bench.benchmark import _run_tier2_eval_pass, _worker_main
+    from qwen4_ssd import Engine, load_gguf
+
+    # Strip the pytest CPU oracle wrapper so the test reflects standalone bench subprocesses.
+    graph_decode = getattr(Engine.decode_step, "graph_decode_step", Engine.decode_step)
+    monkeypatch.setattr(Engine, "decode_step", graph_decode)
+
+    gguf_path = tmp_path / "tiny_cuda_bench.gguf"
+    _write_tiny_benchmark_gguf(gguf_path, seed=53)
+    monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
+    monkeypatch.setenv("QWEN4_BENCH_TIER3_DECODE_LEN", "4")
+
+    ref_f32 = tmp_path / "ref_cuda.f32"
+    ref_meta = tmp_path / "ref_cuda_meta.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier3-ref",
+                "--model",
+                str(gguf_path),
+                "--max-context",
+                "64",
+                "--tier3-depth",
+                "16",
+                "--out-ref",
+                str(ref_f32),
+                "--out-json",
+                str(ref_meta),
+                "--device",
+                "cuda",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+
+    corrupt_json = tmp_path / "corrupt_cuda_t3.json"
+    rc_corrupt = _worker_main(
+        [
+            "--worker",
+            "tier3-check",
+            "--model",
+            str(gguf_path),
+            "--ref-logits",
+            str(ref_f32),
+            "--ref-meta",
+            str(ref_meta),
+            "--max-context",
+            "64",
+            "--vram-cache-mb",
+            "0.5",
+            "--ram-cache-mb",
+            "0.25",
+            "--corrupt-cached-slot",
+            "--out-json",
+            str(corrupt_json),
+            "--device",
+            "cuda",
+            "--no-verify",
+        ]
+    )
+    assert rc_corrupt == 1
+    corrupt_rep = json.loads(corrupt_json.read_text(encoding="utf-8"))
+    assert corrupt_rep["passed"] is False
+    assert corrupt_rep["corrupted_slot"]["vram_slot_id"] >= 0
+
+    prompts = [{"name": "cuda_replay", "tokens": [3, 7, 11, 15, 19, 23]}]
+    save_dir = tmp_path / "tier2_cuda"
+    save_dir.mkdir()
+    with (
+        load_gguf(gguf_path, device="cuda", dtype=torch.float32, max_seq_len=64, verify=False) as model,
+        Engine(model, max_seq_len=64, kv_dtype=torch.float32, vram_cache_mb=0.5, ram_cache_mb=0.25) as engine,
+    ):
+        free_paths, _, _ = _run_tier2_eval_pass(
+            engine, prompts, vocab_size=model.config.vocab_size, prefill_chunk=4, save_dir=save_dir, prefix="free"
+        )
+        forced_topk = np.zeros((6, model.config.num_hidden_layers, model.config.num_experts_per_tok), dtype=np.int32)
+        forced_topk[..., 1] = 1
+        replay_paths, _, total_lt = _run_tier2_eval_pass(
+            engine,
+            prompts,
+            vocab_size=model.config.vocab_size,
+            prefill_chunk=4,
+            save_dir=save_dir,
+            prefix="replay",
+            llama_topk=forced_topk,
+        )
+        assert total_lt == 3 * 6 * model.config.num_hidden_layers
+        free_dec = np.load(free_paths["decode"])
+        replay_dec = np.load(replay_paths["decode"])
+        assert not np.allclose(free_dec, replay_dec, atol=1e-4)

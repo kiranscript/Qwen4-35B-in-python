@@ -16,8 +16,7 @@ streams experts to the GPU as each token needs them.
 | Peak resident RAM | 3.09 GiB (under a 4.25 GiB swapless cap) |
 | Peak GPU memory (PyTorch-tracked) | 2.88 GiB |
 
-See [Benchmarks](#benchmarks) for the comparison with `llama.cpp` (about 2.8× tuned `llama.cpp`) and how it was
-measured, and [Accuracy](#accuracy) for what is and isn't verified yet.
+See [Benchmarks](#benchmarks) for the comparison with `llama.cpp` and how it was measured, and [Accuracy](#accuracy) for what is and isn't verified yet.
 
 ## Features
 
@@ -102,7 +101,7 @@ Most of the file can therefore stay on disk:
 ```mermaid
 flowchart LR
     SSD["NVMe SSD<br/>original GGUF"] -->|"io_uring + O_DIRECT"| RAM["Pinned RAM cache"]
-    RAM --> GPU["GPU cache<br/>(bank + Spare slots)"]
+    RAM --> GPU["VRAM bank<br/>(bank + Spare slots)"]
     SSD -->|"Conveyor prefill"| STAGING["GPU staging buffer"]
     GPU --> KERNELS["Triton kernels"]
     STAGING --> KERNELS
@@ -110,7 +109,7 @@ flowchart LR
 
 Without caching, each token would read 320 experts, or 568 MB. Exclusive GPU and RAM pools keep the experts used most
 often (scoring by LFU with an 8-token decay half-life). During decoding, cold misses run from **Spare slots** in the
-GPU cache without evicting hotter experts, while Lookahead prefetch overlaps next-layer `O_DIRECT` reads into RAM.
+**VRAM bank** without evicting hotter experts, while Lookahead prefetch overlaps next-layer `O_DIRECT` reads into RAM.
 During **Conveyor prefill**, active experts stream once per layer through GPU **Staging buffers**.
 
 <details>
