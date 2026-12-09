@@ -14,12 +14,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from .config import Qwen4Config
-from .io import MAX_QUEUE_DEPTH
+from .io import PAGE_SIZE
 from .pinned import host_empty
 from .quant import ExpertSlotLayout, QuantType
 
 if TYPE_CHECKING:
-    from .io import AsyncReadHandle, BlockReader, ReadRequest
+    from .io import BlockReader
     from .model import ExpertOffset
 
 DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
@@ -35,7 +35,8 @@ class _PendingPrefetch:
     layer_idx: int
     buf_set: int
     slot_by_key: dict[ExpertKey, int]
-    handles: list[AsyncReadHandle]
+    group: int
+    started: float
     total_bytes: int
 
 
@@ -117,7 +118,7 @@ def default_ram_tier_budget_bytes(
     """Return the automatic RAM tier size in bytes.
 
     At most a quarter of the smallest of host RAM, the 6 GiB Memory envelope and the cgroup limit,
-    and never more than what is available after ``overhead_bytes`` (reserve plus bounce buffers).
+    and never more than what is available after ``overhead_bytes`` (reserve plus the landing slots for NVMe reads).
     """
     budget = max(0, available_bytes - overhead_bytes)
     if total_bytes > 0:
@@ -249,6 +250,7 @@ class ResidencyManager:
             intermediate_size=config.moe_intermediate_size,
             down_max_quant_type=down_max_qt,
         )
+        self.head_offsets = self._head_offsets(config, expert_offsets, self.layout)
         slot_bytes = self.layout.slot_bytes
         total_experts = config.num_hidden_layers * config.num_experts
 
@@ -277,9 +279,11 @@ class ResidencyManager:
             usable_vram = max(0, free_vram - vram_reserve_bytes - staging_bytes)
             self.vram_slots = min(total_experts, usable_vram // slot_bytes)
 
-        bounce_sets = 3 if self.prefetch else 1
-        bounce_slots = max(resolved_staging, 1)
-        bounce_bytes = bounce_sets * bounce_slots * slot_bytes
+        # Host Expert slots that NVMe reads land in before they are copied to the GPU: one set for demand reads and
+        # two for Lookahead prefetch.
+        landing_sets = 3 if self.prefetch else 1
+        landing_slots = max(resolved_staging, 1)
+        landing_bytes = landing_sets * landing_slots * slot_bytes
 
         if ram_cache_mb is not None:
             self.ram_slots = min(total_experts, int(ram_cache_mb * 1024 * 1024) // slot_bytes)
@@ -289,10 +293,10 @@ class ResidencyManager:
                     available_bytes=available_host_ram_bytes(),
                     total_bytes=total_host_ram_bytes(),
                     cgroup_max_bytes=cgroup_memory_max_bytes(),
-                    overhead_bytes=ram_reserve_bytes + bounce_bytes,
+                    overhead_bytes=ram_reserve_bytes + landing_bytes,
                 )
             else:
-                usable_ram = max(0, ram_budget_bytes - ram_reserve_bytes - bounce_bytes)
+                usable_ram = max(0, ram_budget_bytes - ram_reserve_bytes - landing_bytes)
             self.ram_slots = min(total_experts, usable_ram // slot_bytes)
 
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
@@ -304,9 +308,9 @@ class ResidencyManager:
             return host_empty(count * slot_bytes, pin=pin).view(count, slot_bytes)
 
         self.ram_tier = host_slots(self.ram_slots)
-        self._demand_bounce = host_slots(bounce_slots)
-        self._prefetch_bounce: list[torch.Tensor] = (
-            [host_slots(bounce_slots) for _ in range(2)] if self.prefetch else []
+        self._demand_slots = host_slots(landing_slots)
+        self._prefetch_slots: list[torch.Tensor] = (
+            [host_slots(landing_slots) for _ in range(2)] if self.prefetch else []
         )
 
         self._copy_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device) if self._is_cuda else None
@@ -417,37 +421,61 @@ class ResidencyManager:
         self._vram_pool.insert(key, score, seq)
         self._admit_to_ram(victim, self._freq.get(victim, 0.0), self._last_seq.get(victim, 0))
 
-    def _expert_read_reqs(self, key: ExpertKey, dst_slot: torch.Tensor) -> tuple[list[ReadRequest], int]:
+    @staticmethod
+    def _head_offsets(
+        config: Qwen4Config, expert_offsets: dict[ExpertKey, ExpertOffset], layout: ExpertSlotLayout
+    ) -> dict[int, int]:
+        """Each layer's head offset: where its matrices start within a page of the GGUF (see ``ExpertSlotLayout``).
+
+        Every expert in a layer, and its gate, up and down matrices, must share it, and each matrix must fit in its
+        region of an Expert slot once read from the page it starts in. The loader guarantees both for a real GGUF.
+        """
+        heads: dict[int, int] = {}
+        for layer in range(config.num_hidden_layers):
+            head = expert_offsets[(layer, 0)].gate_offset % PAGE_SIZE
+            for expert in range(config.num_experts):
+                loc = expert_offsets[(layer, expert)]
+                if {loc.gate_offset % PAGE_SIZE, loc.up_offset % PAGE_SIZE, loc.down_offset % PAGE_SIZE} != {head}:
+                    raise ValueError(
+                        f"Layer {layer} expert {expert} does not start at byte {head} of a {PAGE_SIZE}-byte page "
+                        f"like the layer's other expert matrices."
+                    )
+            loc = expert_offsets[(layer, 0)]
+            for nbytes, region_start, region_end in (
+                (loc.gate_bytes, layout.gate_offset, layout.up_offset),
+                (loc.up_bytes, layout.up_offset, layout.down_offset),
+                (loc.down_bytes, layout.down_offset, layout.slot_bytes),
+            ):
+                if head + nbytes > region_end - region_start:
+                    raise ValueError(f"Layer {layer}'s expert matrices do not fit an Expert slot region.")
+            heads[layer] = head
+        return heads
+
+    def _expert_reads(self, key: ExpertKey, dst_slot: torch.Tensor) -> tuple[list[tuple[int, int, int]], int]:
+        """The reads that fill ``dst_slot`` with one expert straight from disk, and the bytes of expert they carry.
+
+        Each matrix is read from the page it starts in, into its page-aligned region of the slot, so that it lands
+        ``head_offset`` bytes into the region.
+        """
         loc = self.expert_offsets[key]
         layout = self.layout
-        down_end = layout.down_offset + loc.down_bytes
-        reqs: list[ReadRequest] = [
-            (loc.gate_offset, loc.gate_bytes, dst_slot[layout.gate_offset : layout.up_offset]),
-            (loc.up_offset, loc.up_bytes, dst_slot[layout.up_offset : layout.down_offset]),
-            (loc.down_offset, loc.down_bytes, dst_slot[layout.down_offset : down_end]),
+        head = self.head_offsets[key[0]]
+        base = dst_slot.data_ptr()
+        reads = [
+            (file_offset - head, -(-(head + nbytes) // PAGE_SIZE) * PAGE_SIZE, base + region)
+            for file_offset, nbytes, region in (
+                (loc.gate_offset, loc.gate_bytes, layout.gate_offset),
+                (loc.up_offset, loc.up_bytes, layout.up_offset),
+                (loc.down_offset, loc.down_bytes, layout.down_offset),
+            )
         ]
-        return reqs, loc.gate_bytes + loc.up_bytes + loc.down_bytes
+        return reads, loc.gate_bytes + loc.up_bytes + loc.down_bytes
 
-    def _submit_async_wave(self, reqs: Sequence[ReadRequest]) -> list[AsyncReadHandle]:
-        wave_qd = min(max(self.reader.queue_depth, 1), MAX_QUEUE_DEPTH)
-        return [self.reader.submit_async(reqs[start : start + wave_qd]) for start in range(0, len(reqs), wave_qd)]
-
-    def _await_async_handles(
-        self,
-        handles: Sequence[AsyncReadHandle],
-        total_bytes: int,
-        *,
-        record_stats: bool = True,
-    ) -> None:
-        t0 = time.perf_counter()
-        for handle in handles:
-            self.reader.wait_async(handle)
-        wait_elapsed = time.perf_counter() - t0
-        io_elapsed = sum(float(getattr(handle, "elapsed_seconds", 0.0)) for handle in handles)
-        if io_elapsed <= 0.0:
-            io_elapsed = wait_elapsed
+    def _await_reads(self, group: int, started: float, total_bytes: int, *, record_stats: bool = True) -> None:
+        """Wait for a group of expert reads. The stats count the time from submitting the reads to seeing them done."""
+        self.reader.wait(group)
         if record_stats and self.stats_callback is not None and total_bytes > 0:
-            self.stats_callback(total_bytes, io_elapsed)
+            self.stats_callback(total_bytes, max(time.perf_counter() - started, 1e-9))
 
     def _drain_pending_prefetch(
         self, target_layer: int | None = None, *, record_stats: bool = True
@@ -459,20 +487,20 @@ class ResidencyManager:
         pending = self._pending_prefetches.pop(target_layer, None)
         if pending is None:
             return {}
-        self._await_async_handles(pending.handles, pending.total_bytes, record_stats=record_stats)
-        buf = self._prefetch_bounce[pending.buf_set]
+        self._await_reads(pending.group, pending.started, pending.total_bytes, record_stats=record_stats)
+        buf = self._prefetch_slots[pending.buf_set]
         return {key: buf[slot_idx] for key, slot_idx in pending.slot_by_key.items()}
 
     def schedule_prefetch(self, layer_idx: int, predicted_expert_ids: torch.Tensor) -> None:
-        """Predictively submit non-blocking NVMe reads (QD <= 8) for layer ``layer_idx`` misses."""
+        """Predictively submit non-blocking NVMe reads for layer ``layer_idx`` misses."""
         if not self.prefetch:
             return
         if layer_idx in self._pending_prefetches:
             self._drain_pending_prefetch(layer_idx)
 
         buf_set = layer_idx % 2
-        bounce = self._prefetch_bounce[buf_set]
-        max_slots = int(bounce.shape[0])
+        landing = self._prefetch_slots[buf_set]
+        max_slots = int(landing.shape[0])
         seen: set[int] = set()
         miss_keys: list[ExpertKey] = []
         for eid in predicted_expert_ids.tolist():
@@ -494,26 +522,29 @@ class ResidencyManager:
             self._prefetch_copy_done[buf_set].synchronize()
             self._prefetch_copy_recorded[buf_set] = False
 
-        reqs: list[ReadRequest] = []
+        reads: list[tuple[int, int, int]] = []
         slot_by_key: dict[ExpertKey, int] = {}
         total_bytes = 0
         for idx, key in enumerate(miss_keys):
-            key_reqs, key_bytes = self._expert_read_reqs(key, bounce[idx])
-            reqs.extend(key_reqs)
+            key_reads, key_bytes = self._expert_reads(key, landing[idx])
+            reads.extend(key_reads)
             total_bytes += key_bytes
             slot_by_key[key] = idx
 
-        handles = self._submit_async_wave(reqs)
+        started = time.perf_counter()
+        group = self.reader.submit(reads)
         self.prefetch_issued += len(slot_by_key)
         self._pending_prefetches[layer_idx] = _PendingPrefetch(
             layer_idx=layer_idx,
             buf_set=buf_set,
             slot_by_key=slot_by_key,
-            handles=handles,
+            group=group,
+            started=started,
             total_bytes=total_bytes,
         )
 
-    def _read_experts_into_bounce(self, keys: list[ExpertKey]) -> dict[ExpertKey, torch.Tensor]:
+    def _read_experts(self, keys: list[ExpertKey]) -> dict[ExpertKey, torch.Tensor]:
+        """Read experts from NVMe into the demand slots, and return when they have all arrived."""
         if not keys:
             return {}
         if self._is_cuda and self._demand_copy_recorded:
@@ -521,21 +552,18 @@ class ResidencyManager:
             self._demand_copy_done.synchronize()
             self._demand_copy_recorded = False
 
-        reqs: list[ReadRequest] = []
+        reads: list[tuple[int, int, int]] = []
         total_bytes = 0
         out: dict[ExpertKey, torch.Tensor] = {}
         for idx, key in enumerate(keys):
-            dst_slot = self._demand_bounce[idx]
-            key_reqs, key_bytes = self._expert_read_reqs(key, dst_slot)
-            reqs.extend(key_reqs)
+            dst_slot = self._demand_slots[idx]
+            key_reads, key_bytes = self._expert_reads(key, dst_slot)
+            reads.extend(key_reads)
             total_bytes += key_bytes
             out[key] = dst_slot
 
-        t0 = time.perf_counter()
-        self.reader.read_batch(reqs)
-        elapsed = time.perf_counter() - t0
-        if self.stats_callback is not None:
-            self.stats_callback(total_bytes, elapsed)
+        started = time.perf_counter()
+        self._await_reads(self.reader.submit(reads), started, total_bytes)
         return out
 
     def _compute_prefill_batches(
@@ -544,6 +572,7 @@ class ResidencyManager:
         batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
         down_quant_type: QuantType,
         *,
+        head_offset: int,
         out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
         from .kernels import ExpertBatch, triton_moe_prefill
@@ -553,6 +582,7 @@ class ResidencyManager:
             [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
             self.layout,
             down_quant_type,
+            head_offset=head_offset,
             out_dtype=out_dtype,
         )
 
@@ -655,7 +685,7 @@ class ResidencyManager:
             access_records[key] = (score, seq)
             slots.append(self.vram_slots + staged_idx_by_key[key])
 
-        demand_bufs = self._read_experts_into_bounce(nvme_keys)
+        demand_bufs = self._read_experts(nvme_keys)
         sources.extend((staged_idx_by_key[key], demand_bufs[key]) for key in nvme_keys)
         for s_idx, cpu_src in sources:
             self.staging[s_idx].copy_(cpu_src, non_blocking=self._is_cuda)
@@ -725,6 +755,7 @@ class ResidencyManager:
         if hidden_states.shape[0] == 0:
             return torch.empty_like(hidden_states)
 
+        head = self.head_offsets[layer_idx]
         prefetched = self._drain_pending_prefetch(layer_idx)
         if self._is_cuda and self._demand_copy_recorded and self._demand_copy_done is not None:
             self._demand_copy_done.synchronize()
@@ -757,33 +788,32 @@ class ResidencyManager:
         num_bufs = 2 if self.staging_slots >= 2 else 1
         chunks = [stream_items[i : i + half] for i in range(0, len(stream_items), half)]
 
-        def submit_chunk_io(
-            chunk_idx: int,
-        ) -> tuple[int, list[AsyncReadHandle], int, dict[ExpertKey, torch.Tensor]]:
+        def submit_chunk_io(chunk_idx: int) -> tuple[int, int | None, float, int, dict[ExpertKey, torch.Tensor]]:
             buf_idx = chunk_idx % num_bufs
             nvme_keys = [k for k, _, _ in chunks[chunk_idx] if k not in pre_ram_slot and k not in prefetched]
             if not nvme_keys:
-                return buf_idx, [], 0, {}
+                return buf_idx, None, 0.0, 0, {}
             if self._is_cuda and self._conveyor_h2d_recorded[buf_idx]:
                 self._conveyor_h2d_done[buf_idx].synchronize()
                 self._conveyor_h2d_recorded[buf_idx] = False
-            reqs: list[ReadRequest] = []
+            reads: list[tuple[int, int, int]] = []
             demand_bufs: dict[ExpertKey, torch.Tensor] = {}
             total_bytes = 0
             base_slot = buf_idx * half
             for idx, key in enumerate(nvme_keys):
-                dst_slot = self._demand_bounce[base_slot + idx]
-                k_reqs, k_bytes = self._expert_read_reqs(key, dst_slot)
-                reqs.extend(k_reqs)
+                dst_slot = self._demand_slots[base_slot + idx]
+                k_reads, k_bytes = self._expert_reads(key, dst_slot)
+                reads.extend(k_reads)
                 total_bytes += k_bytes
                 demand_bufs[key] = dst_slot
-            return buf_idx, self._submit_async_wave(reqs), total_bytes, demand_bufs
+            started = time.perf_counter()
+            return buf_idx, self.reader.submit(reads), started, total_bytes, demand_bufs
 
         next_io = submit_chunk_io(0) if chunks else None
 
         if vram_batches:
             out_acc = self._compute_prefill_batches(
-                hidden_states, vram_batches, down_quant_type, out_dtype=torch.float64
+                hidden_states, vram_batches, down_quant_type, head_offset=head, out_dtype=torch.float64
             )
         else:
             out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
@@ -803,10 +833,10 @@ class ResidencyManager:
 
         for chunk_idx, chunk in enumerate(chunks):
             assert next_io is not None
-            buf_idx, handles, total_bytes, demand_bufs = next_io
+            buf_idx, group, started, total_bytes, demand_bufs = next_io
             next_io = None
-            if handles:
-                self._await_async_handles(handles, total_bytes, record_stats=True)
+            if group is not None:
+                self._await_reads(group, started, total_bytes)
             if num_bufs == 2 and chunk_idx + 1 < len(chunks):
                 next_io = submit_chunk_io(chunk_idx + 1)
 
@@ -851,7 +881,7 @@ class ResidencyManager:
 
             out_acc.add_(
                 self._compute_prefill_batches(
-                    hidden_states, eval_batches, down_quant_type, out_dtype=torch.float64
+                    hidden_states, eval_batches, down_quant_type, head_offset=head, out_dtype=torch.float64
                 )
             )
 

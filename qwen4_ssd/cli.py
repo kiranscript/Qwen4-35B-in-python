@@ -186,30 +186,25 @@ def run_bench_ssd(
     try:
         with tempfile.NamedTemporaryFile(dir=target_dir, prefix="qwen4_ssd_probe_", suffix=".bin") as probe:
             file_bytes = _fill_probe_file(probe.file, size_mb, seed)
-            for prefer_ring in (True, False):
-                with open_block_reader(probe.name, use_io_uring=prefer_ring) as reader:
-                    backends[reader.backend_name] = _benchmark_backend(
-                        reader, file_bytes=file_bytes, duration_s=duration_s, seed=seed + 1
-                    )
-                    if reader.backend_name == "pread":
-                        break
+            with open_block_reader(probe.name) as reader:
+                backends["io_uring"] = _benchmark_backend(
+                    reader, file_bytes=file_bytes, duration_s=duration_s, seed=seed + 1
+                )
     finally:
         if main_thread:
             signal.signal(signal.SIGTERM, old_sigterm)
 
-    pred_backend = "io_uring" if "io_uring" in backends else "pread"
-    pred_metrics = backends[pred_backend]
+    pred_metrics = backends["io_uring"]
     prediction = predict_qwen4_q4_0_tok_s(
         float(pred_metrics["expert_3x576k"]["gb_s"]),
         float(pred_metrics["ple_16x4k"]["mean_ms"]),
     )
-    prediction["backend"] = pred_backend
+    prediction["backend"] = "io_uring"
 
     return {
         "probe_dir": str(target_dir),
         "size_mb": size_mb,
         "duration_s": duration_s,
-        "io_uring_available": "io_uring" in backends,
         "backends": backends,
         "predicted_qwen4_35b_q4_0": prediction,
     }
@@ -219,16 +214,13 @@ def _format_bench_table(report: dict[str, Any]) -> str:
     lines = [
         (
             f"SSD probe ({report['probe_dir']}, {report['size_mb']} MiB, "
-            f"{report['duration_s']:.2f}s/phase, O_DIRECT QD<=8)"
+            f"{report['duration_s']:.2f}s/phase, O_DIRECT io_uring)"
         ),
         f"{'Backend':<10} {'Workload':<22} {'GB/s':>8} {'Mean(ms)':>10} {'p50(ms)':>9} {'p99(ms)':>9} {'Bursts':>8}",
         "-" * 78,
     ]
     backends: dict[str, dict[str, dict[str, Any]]] = report["backends"]
-    for backend in ("io_uring", "pread"):
-        if backend not in backends:
-            lines.append(f"{backend:<10} {'(unavailable)':<22}")
-            continue
+    for backend in backends:
         for key, label in (("expert_3x576k", "3x576 KiB expert x4"), ("ple_16x4k", "16x4 KiB PLE sparse")):
             m = backends[backend][key]
             lines.append(
@@ -762,7 +754,7 @@ def main(
         except ValueError as exc:
             print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 2
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 1
         except KeyboardInterrupt:

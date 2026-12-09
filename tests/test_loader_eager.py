@@ -404,7 +404,7 @@ def test_ple_table_o_direct_sparse_streaming_matches_in_memory(
 
     ssd_table = PLETable.from_config(cfg, layer_idx=1, ple_layer_index=0)
     recorded: list[tuple[int, float]] = []
-    with open_block_reader(bin_path, use_io_uring=True) as reader:
+    with open_block_reader(bin_path) as reader:
         ssd_table.set_block_reader(
             reader,
             data_offset=prefix_pad,
@@ -1032,6 +1032,22 @@ def test_loader_refuses_expert_matrices_that_are_not_whole_4k_pages(tmp_path: Pa
 
     with pytest.raises(ValueError, match=r"whole number of 4096-byte pages"):
         load_gguf(gguf_path, device="cpu", dtype=torch.float32, max_seq_len=64, verify=False)
+
+
+def test_loading_without_gcc_stops_at_once_with_one_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import qwen4_ssd.io as io_mod
+    from qwen4_ssd.loader import load_gguf
+
+    gguf_path = tmp_path / "tiny_quant.gguf"
+    _build_quantized_tiny_gguf(gguf_path)
+    monkeypatch.setenv("QWEN4_SSD_CACHE_DIR", str(tmp_path / "no-build-cache"))
+    monkeypatch.setattr(io_mod.shutil, "which", lambda _name: None)
+
+    # verify=True would hash the file first; the missing compiler must be reported before any of that work.
+    with pytest.raises(io_mod.MissingCompilerError, match=r"gcc is required .*apt install gcc"):
+        load_gguf(gguf_path, device="cpu", dtype=torch.float32, max_seq_len=64)
 
 
 def test_loader_exposes_each_layers_head_offset(tmp_path: Path) -> None:

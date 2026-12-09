@@ -33,6 +33,7 @@ class DecodeGraphs:
         self.dtype = model.dtype
         self.lookahead = residency.prefetch
         self.down_quant_types = [residency.expert_offsets[(i, 0)].down_quant_type for i in range(self.num_layers)]
+        self.head_offsets = [residency.head_offsets[i] for i in range(self.num_layers)]
 
         routes = cfg.num_experts_per_tok
 
@@ -73,6 +74,7 @@ class DecodeGraphs:
             self.weights,
             res.layout,
             self.down_quant_types[layer_idx],
+            head_offset=self.head_offsets[layer_idx],
             out_dtype=torch.float64,
         )
         mlp_out = layer.mlp.add_shared_expert(self.mlp_in, routed.to(self.dtype).unsqueeze(0))

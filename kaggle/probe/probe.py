@@ -40,7 +40,7 @@ IO_URING_SHIM_C = ""  # kernel.py: inline-shim
 PINNED_NAME = "Qwen4-35B-A3B-Q4_0.gguf"
 PINNED_SIZE = 32_171_284_768
 EXPERT_MATRIX_BYTES = 144 * 4096  # one Q4_0 expert matrix is exactly 144 pages (ADR-0002)
-QD = 8  # the shim's Q4_MAX_QD
+QD = 8  # reads per round
 LLAMA_REPO = "https://github.com/ggml-org/llama.cpp"
 LLAMA_BUILD_TIMEOUT_S = 45 * 60
 
@@ -279,56 +279,56 @@ def shim_roundtrip(target: str, rounds: int = 64) -> dict[str, Any]:
     if cc["rc"] != 0:
         return {"verdict": "fail: gcc could not compile the shim", "gcc_output": cc["out"]}
     lib = ctypes.CDLL(str(so_path), use_errno=True)
-    lib.q4_uring_create.argtypes = [ctypes.c_int, ctypes.c_uint]
-    lib.q4_uring_create.restype = ctypes.c_void_p
-    lib.q4_uring_destroy.argtypes = [ctypes.c_void_p]
-    lib.q4_uring_read_batch.argtypes = [
+    lib.q4_ring_open.argtypes = [ctypes.c_int, ctypes.c_uint]
+    lib.q4_ring_open.restype = ctypes.c_void_p
+    lib.q4_ring_close.argtypes = [ctypes.c_void_p]
+    lib.q4_ring_submit.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint,
         ctypes.POINTER(ctypes.c_uint64),
         ctypes.POINTER(ctypes.c_uint32),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int,
     ]
-    lib.q4_uring_read_batch.restype = ctypes.c_int
+    lib.q4_ring_submit.restype = ctypes.c_int
+    lib.q4_ring_wait.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.q4_ring_wait.restype = ctypes.c_int
     fd = os.open(target, os.O_RDONLY | os.O_DIRECT)
     try:
         ctypes.set_errno(0)
-        ring = lib.q4_uring_create(fd, QD)
+        ring = lib.q4_ring_open(fd, 580 * 1024)
         if not ring:
             err = ctypes.get_errno()
-            return {"verdict": f"fail: q4_uring_create errno {errno.errorcode.get(err, err)}: {os.strerror(err)}"}
+            return {"verdict": f"fail: q4_ring_open errno {errno.errorcode.get(err, err)}: {os.strerror(err)}"}
         try:
             size = os.fstat(fd).st_size
             bufs = [mmap.mmap(-1, EXPERT_MATRIX_BYTES) for _ in range(QD)]
-            addrs = (ctypes.c_void_p * QD)(*[ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in bufs])
+            addrs = (ctypes.c_uint64 * QD)(*[ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in bufs])
             lengths = (ctypes.c_uint32 * QD)(*([EXPERT_MATRIX_BYTES] * QD))
             ref = mmap.mmap(-1, EXPERT_MATRIX_BYTES)
-            mismatches = short = 0
+            mismatches = failed = 0
             start = time.perf_counter()
             total = 0
             for r in range(rounds):
                 offs = random_offsets(size, QD, EXPERT_MATRIX_BYTES, seed=r)
                 offsets = (ctypes.c_uint64 * QD)(*offs)
-                results = (ctypes.c_int64 * QD)()
-                rc = lib.q4_uring_read_batch(ring, QD, offsets, lengths, addrs, results)
+                rc = lib.q4_ring_submit(ring, QD, offsets, lengths, addrs, 1)
+                rc = lib.q4_ring_wait(ring, 1) or rc
                 if rc != 0:
-                    return {"verdict": f"fail: read_batch returned {rc} ({os.strerror(-rc)}) in round {r}"}
-                for i in range(QD):
-                    if results[i] != EXPERT_MATRIX_BYTES:
-                        short += 1
-                        continue
-                    total += results[i]
-                    if r == 0:  # byte-compare the first wave against an independent preadv
+                    failed += 1
+                    continue
+                total += QD * EXPERT_MATRIX_BYTES
+                if r == 0:  # byte-compare the first round against an independent preadv
+                    for i in range(QD):
                         os.preadv(fd, [ref], offs[i])
                         if bytes(bufs[i]) != bytes(ref):
                             mismatches += 1
             elapsed = time.perf_counter() - start
         finally:
-            lib.q4_uring_destroy(ring)
+            lib.q4_ring_close(ring)
         out = {"rounds": rounds, "queue_depth": QD, "gb_per_s": round(total / elapsed / 1e9, 3)}
-        if short or mismatches:
-            return {**out, "verdict": f"fail: {short} short/failed reads, {mismatches} byte mismatches vs preadv"}
+        if failed or mismatches:
+            return {**out, "verdict": f"fail: {failed} failed rounds, {mismatches} byte mismatches vs preadv"}
         return {**out, "verdict": "pass"}
     finally:
         os.close(fd)

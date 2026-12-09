@@ -43,5 +43,12 @@ def pinned_empty(nbytes: int) -> torch.Tensor:
 
 
 def host_empty(nbytes: int, *, pin: bool) -> torch.Tensor:
-    """A 1-D uint8 host tensor: exact-size pinned when ``pin`` is true, otherwise ordinary pageable memory."""
-    return pinned_empty(nbytes) if pin else torch.empty(nbytes, dtype=torch.uint8)
+    """A 1-D uint8 host tensor: exact-size pinned when ``pin`` is true, otherwise ordinary pageable memory.
+
+    Either way it starts on a page boundary, so it can be the destination of an ``O_DIRECT`` read.
+    """
+    if pin:
+        return pinned_empty(nbytes)
+    if nbytes == 0:
+        return torch.empty(0, dtype=torch.uint8)
+    return torch.frombuffer(mmap.mmap(-1, -(-nbytes // PAGE_SIZE) * PAGE_SIZE), dtype=torch.uint8)[:nbytes]

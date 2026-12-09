@@ -180,9 +180,23 @@ class QuantTensor:
         return dequantize_weight(self, dtype=dtype)
 
 
+PAGE_BYTES = 4096
+
+
+def _region_bytes(matrix_bytes: int) -> int:
+    """Room for a matrix that starts anywhere in a page: its pages, plus one more page for the head."""
+    return -(-matrix_bytes // PAGE_BYTES) * PAGE_BYTES + PAGE_BYTES
+
+
 @dataclass(frozen=True)
 class ExpertSlotLayout:
-    """Byte layout for a whole-expert (gate, up, down) slot inside VRAM bank / Staging buffer."""
+    """Byte layout of an **Expert slot**: the gate, up and down matrices as they sit in the GGUF.
+
+    A slot holds three page-aligned regions. A region is the matrix's bytes read from the page that contains the
+    matrix's first byte (``offset - offset % 4096``), so a region gets the matrix at ``head_offset`` bytes in,
+    where ``head_offset = offset % 4096`` is the same for every expert, and for gate, up and down, in a layer.
+    That is what lets ``O_DIRECT`` read straight into a slot with no repacking.
+    """
 
     hidden_size: int
     intermediate_size: int
@@ -220,11 +234,11 @@ class ExpertSlotLayout:
 
     @property
     def up_offset(self) -> int:
-        return self.gate_bytes
+        return _region_bytes(self.gate_bytes)
 
     @property
     def down_offset(self) -> int:
-        return self.gate_bytes + self.up_bytes
+        return self.up_offset + _region_bytes(self.up_bytes)
 
     def down_row_bytes(self, down_quant_type: QuantType) -> int:
         if down_quant_type not in (QuantType.Q4_0, QuantType.Q4_1):
@@ -236,9 +250,20 @@ class ExpertSlotLayout:
     def down_bytes(self, down_quant_type: QuantType) -> int:
         return self.hidden_size * self.down_row_bytes(down_quant_type)
 
+    def matrices(
+        self, slot: torch.Tensor, head_offset: int, down_quant_type: QuantType
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The raw gate, up and down bytes in ``slot``, for a layer with the given head offset."""
+        down_bytes = self.down_bytes(down_quant_type)
+        return (
+            slot[self.gate_offset + head_offset : self.gate_offset + head_offset + self.gate_bytes],
+            slot[self.up_offset + head_offset : self.up_offset + head_offset + self.up_bytes],
+            slot[self.down_offset + head_offset : self.down_offset + head_offset + down_bytes],
+        )
+
     @property
     def slot_bytes(self) -> int:
-        return self.down_offset + self.down_bytes(self.down_max_quant_type)
+        return self.down_offset + _region_bytes(self.down_bytes(self.down_max_quant_type))
 
 
 def pack_expert_slot(
@@ -248,9 +273,15 @@ def pack_expert_slot(
     down_raw: torch.Tensor,
     down_quant_type: QuantType = QuantType.Q4_0,
     *,
+    head_offset: int = 0,
     dst: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack raw ``gate``, ``up``, and ``down`` tensors into one contiguous ``uint8`` Expert slot."""
+    """Pack raw ``gate``, ``up``, and ``down`` tensors into one contiguous ``uint8`` Expert slot.
+
+    Each matrix goes ``head_offset`` bytes into its region, as it would after an ``O_DIRECT`` read from disk.
+    """
+    if not 0 <= head_offset < PAGE_BYTES:
+        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     expected_down_bytes = layout.down_bytes(down_quant_type)
     for name, tensor, expected_bytes in (
         ("gate_raw", gate_raw, layout.gate_bytes),
@@ -271,12 +302,9 @@ def pack_expert_slot(
             )
         slot = dst
 
-    slot[layout.gate_offset : layout.up_offset].copy_(gate_raw.reshape(-1))
-    slot[layout.up_offset : layout.down_offset].copy_(up_raw.reshape(-1))
-    down_end = layout.down_offset + expected_down_bytes
-    slot[layout.down_offset : down_end].copy_(down_raw.reshape(-1))
-    if down_end < layout.slot_bytes:
-        slot[down_end:].zero_()
+    slot.zero_()
+    for region, raw in ((layout.gate_offset, gate_raw), (layout.up_offset, up_raw), (layout.down_offset, down_raw)):
+        slot[region + head_offset : region + head_offset + raw.numel()].copy_(raw.reshape(-1))
     return slot
 
 

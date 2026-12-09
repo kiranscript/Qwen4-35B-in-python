@@ -795,7 +795,6 @@ with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
-    use_io_uring=False,
     residency=False,
     verify=False,
 )) as model:
@@ -1240,7 +1239,6 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
         device="cpu",
         dtype=torch.float32,
         kv_dtype=torch.float32,
-        use_io_uring=False,
         residency=False,
         verify=False,
     ) as ref_model:
@@ -1387,7 +1385,6 @@ with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
-    use_io_uring=False,
     residency=False,
     verify=False,
 )) as model:

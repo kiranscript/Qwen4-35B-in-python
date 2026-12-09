@@ -121,19 +121,14 @@ def _scan(
 
 
 def _slot_weights(
-    mgr: ResidencyManager, slot: torch.Tensor, down_quant_type: QuantType
+    mgr: ResidencyManager, slot: torch.Tensor, down_quant_type: QuantType, head_offset: int
 ) -> tuple[QuantTensor, QuantTensor, QuantTensor]:
     layout = mgr.layout
     h, i = layout.hidden_size, layout.intermediate_size
-    down_row = layout.down_row_bytes(down_quant_type)
-    down_bytes = layout.down_bytes(down_quant_type)
-    gate_qt = QuantTensor(
-        slot[layout.gate_offset : layout.up_offset].view(i, layout.gate_row_bytes), QuantType.Q4_0, i, h
-    )
-    up_qt = QuantTensor(slot[layout.up_offset : layout.down_offset].view(i, layout.up_row_bytes), QuantType.Q4_0, i, h)
-    down_qt = QuantTensor(
-        slot[layout.down_offset : layout.down_offset + down_bytes].view(h, down_row), down_quant_type, h, i
-    )
+    gate_raw, up_raw, down_raw = layout.matrices(slot, head_offset, down_quant_type)
+    gate_qt = QuantTensor(gate_raw.view(i, layout.gate_row_bytes), QuantType.Q4_0, i, h)
+    up_qt = QuantTensor(up_raw.view(i, layout.up_row_bytes), QuantType.Q4_0, i, h)
+    down_qt = QuantTensor(down_raw.view(h, layout.down_row_bytes(down_quant_type)), down_quant_type, h, i)
     return gate_qt, up_qt, down_qt
 
 
@@ -149,13 +144,14 @@ def _compute_slots(
     slots: list[int],
     weights: list[float],
     down_quant_type: QuantType,
+    head_offset: int,
     *,
     out_dtype: torch.dtype = torch.float64,
 ) -> torch.Tensor:
     out = torch.zeros_like(x_1d, dtype=torch.float64)
     for slot_id, weight in zip(slots, weights, strict=True):
         slot = mgr.vram_bank[slot_id] if slot_id < mgr.vram_slots else mgr.staging[slot_id - mgr.vram_slots]
-        y = _swiglu(x_1d, *_slot_weights(mgr, slot, down_quant_type))
+        y = _swiglu(x_1d, *_slot_weights(mgr, slot, down_quant_type, head_offset))
         out.add_((y * weight).double())
     return out.to(out_dtype)
 
@@ -166,13 +162,14 @@ def _compute_prefill_batches(
     batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     down_quant_type: QuantType,
     *,
+    head_offset: int,
     out_dtype: torch.dtype = torch.float64,
 ) -> torch.Tensor:
     out = torch.zeros_like(x, dtype=torch.float64)
     for slot, rows, weights in batches:
         if not rows.numel():
             continue
-        y = _swiglu(x.index_select(0, rows), *_slot_weights(mgr, slot, down_quant_type))
+        y = _swiglu(x.index_select(0, rows), *_slot_weights(mgr, slot, down_quant_type, head_offset))
         out.index_add_(0, rows, (y * weights.float()[:, None]).double())
     return out.to(out_dtype)
 
@@ -207,10 +204,11 @@ def execute_decode(
             torch.tensor(weights, dtype=torch.float32, device=mgr.device),
             mgr.layout,
             down_quant_type,
+            head_offset=mgr.head_offsets[layer_idx],
             out_dtype=torch.float64,
         )
     else:
-        out = _compute_slots(mgr, x_1d, slots, weights, down_quant_type)
+        out = _compute_slots(mgr, x_1d, slots, weights, down_quant_type, mgr.head_offsets[layer_idx])
     mgr.admit_decode()
     return out.to(hidden_states.dtype).unsqueeze(0)
 
