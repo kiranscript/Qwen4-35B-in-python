@@ -480,7 +480,7 @@ def _quant_and_dequant(
 
 
 def _build_quantized_tiny_gguf(
-    path: Path, *, seed: int = 2027
+    path: Path, *, seed: int = 2027, moe_intermediate_size: int = 256
 ) -> tuple[Qwen4Config, dict[str, torch.Tensor], torch.Tensor]:
     import torch
 
@@ -508,7 +508,7 @@ def _build_quantized_tiny_gguf(
         hc_lowrank=32,
         num_experts=4,
         num_experts_per_tok=2,
-        moe_intermediate_size=64,
+        moe_intermediate_size=moe_intermediate_size,
         shared_expert_intermediate_size=64,
         ple_layer_ids=(2,),
         ple_embed_dim=512,
@@ -881,7 +881,7 @@ def test_quantized_tiny_gguf_eager_end_to_end_parity_and_lifecycle(
     if use_oracle:
         eager(model)
     with Engine(model, max_seq_len=64, kv_dtype=torch.bfloat16) as engine:
-        # Check CPU token_embd, Q5_0->Q8_0 fold, GGUF V-order, O_DIRECT PLE, and non-4K expert offsets
+        # Check CPU token_embd, Q5_0->Q8_0 fold, GGUF V-order, O_DIRECT PLE, and page-aligned expert matrices
         assert engine.device == torch.device(device if device == "cpu" else "cuda:0")
         assert engine.dtype == torch.bfloat16
         assert isinstance(model.embed_tokens, CPUTokenEmbedding)
@@ -897,9 +897,9 @@ def test_quantized_tiny_gguf_eager_end_to_end_parity_and_lifecycle(
             for exp_id in range(cfg.num_experts):
                 loc = model.expert_offsets[(layer_idx, exp_id)]
                 assert loc.down_quant_type == expected_down_qt
-                assert loc.gate_bytes == 64 * (256 // 32 * 18)
-                assert loc.up_bytes == 64 * (256 // 32 * 18)
-                assert loc.down_bytes == 256 * (64 // 32 * (20 if layer_idx == 0 else 18))
+                assert loc.gate_bytes == cfg.moe_intermediate_size * (256 // 32 * 18)
+                assert loc.up_bytes == cfg.moe_intermediate_size * (256 // 32 * 18)
+                assert loc.down_bytes == 256 * (cfg.moe_intermediate_size // 32 * (20 if layer_idx == 0 else 18))
         gate0 = cast(DecoderLayer, model.layers[0]).mlp.shared_expert.gate_proj
         down1 = cast(DecoderLayer, model.layers[1]).mlp.shared_expert.down_proj
         assert isinstance(gate0, QuantLinear) and gate0.weight.quant_type == QuantType.Q8_0
@@ -1021,3 +1021,37 @@ def test_cuda_triton_vs_ref_quant_eager_parity(tmp_path: Path) -> None:
 
 
 
+
+
+def test_loader_refuses_expert_matrices_that_are_not_whole_4k_pages(tmp_path: Path) -> None:
+    from qwen4_ssd.loader import load_gguf
+
+    gguf_path = tmp_path / "not_page_sized.gguf"
+    # 64 x 256 Q4_0 is 9,216 bytes per expert: 2.25 pages.
+    _build_quantized_tiny_gguf(gguf_path, moe_intermediate_size=64)
+
+    with pytest.raises(ValueError, match=r"whole number of 4096-byte pages"):
+        load_gguf(gguf_path, device="cpu", dtype=torch.float32, max_seq_len=64, verify=False)
+
+
+def test_loader_exposes_each_layers_head_offset(tmp_path: Path) -> None:
+    from qwen4_ssd.loader import load_gguf
+
+    gguf_path = tmp_path / "tiny_quant.gguf"
+    cfg, _ref_sd, _ref_ple = _build_quantized_tiny_gguf(gguf_path)
+
+    model = load_gguf(gguf_path, device="cpu", dtype=torch.float32, max_seq_len=64, verify=False)
+
+    reader = gguf.GGUFReader(gguf_path)
+    file_offsets = {t.name: int(t.data_offset) for t in reader.tensors}
+    for layer_idx in range(cfg.num_hidden_layers):
+        gate_head = file_offsets[f"blk.{layer_idx}.ffn_gate_exps.weight"] % 4096
+        assert model.expert_head_offsets[layer_idx] == gate_head
+        for e in range(cfg.num_experts):
+            loc = model.expert_offsets[(layer_idx, e)]
+            assert {loc.gate_offset % 4096, loc.up_offset % 4096, loc.down_offset % 4096} == {gate_head}
+    # The tiny file must put at least one layer's matrices off a page boundary, so a zero head offset
+    # cannot hide a loader that forgets to report it.
+    assert any(model.expert_head_offsets[i] != 0 for i in range(cfg.num_hidden_layers))
+    for model_reader in model._block_readers:
+        model_reader.close()

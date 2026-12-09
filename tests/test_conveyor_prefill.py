@@ -354,8 +354,8 @@ def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, de
             max_seq_len=64,
             kv_dtype=torch.bfloat16,
             residency=True,
-            vram_cache_mb=1.0,
-            ram_cache_mb=1.0,
+            vram_cache_mb=4.0,
+            ram_cache_mb=4.0,
             prefetch=False,
         ) as engine,
     ):
@@ -379,7 +379,9 @@ def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, de
         assert st2.nvme_bytes_read < st1.nvme_bytes_read
 
 
-def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, top_k: int = 2) -> Qwen4Config:
+def _make_tiny_residency_config(
+    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 64
+) -> Qwen4Config:
     return Qwen4Config(
         vocab_size=64,
         hidden_size=256,
@@ -404,7 +406,7 @@ def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, to
         hc_lowrank=32,
         num_experts=num_experts,
         num_experts_per_tok=top_k,
-        moe_intermediate_size=64,
+        moe_intermediate_size=moe_intermediate_size,
         shared_expert_intermediate_size=64,
     )
 
@@ -461,7 +463,8 @@ def _build_expert_file(
 
 
 def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2) -> Qwen4Config:
-    cfg = _make_tiny_residency_config(num_layers=4, num_experts=num_experts, top_k=top_k)
+    # 256 x 256 keeps every Q4_0/Q4_1 expert matrix a whole number of 4 KiB pages.
+    cfg = _make_tiny_residency_config(num_layers=4, num_experts=num_experts, top_k=top_k, moe_intermediate_size=256)
     cfg.ple_layer_ids = (2,)
     cfg.ple_embed_dim = 512
     cfg.ple_conv_kernel_size = 4
@@ -749,7 +752,8 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         all_ref = torch.cat(ref_logits, dim=0)
         all_fast = torch.cat(fast_logits, dim=0)
         assert torch.equal(all_fast.argmax(dim=-1), all_ref.argmax(dim=-1))
-        assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 1e-2
+        # Wider Tiny experts (whole 4 KiB pages) add a little more bf16 rounding noise than the old 1e-2 bound.
+        assert float((all_fast.float() - all_ref.float()).abs().max().item()) <= 3e-2
 
         # return_last_only=True matches prefill(...) [-1:] and subsequent decode_step outputs + reset determinism
         fast_engine.reset()
@@ -761,7 +765,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         for step_idx in range(decode_steps):
             f_step = fast_engine.decode_step(tok_last)
             assert int(f_step.argmax().item()) == int(ref_logits[1 + step_idx].argmax().item())
-            assert float((f_step.float() - ref_logits[1 + step_idx].float()).abs().max().item()) <= 1e-2
+            assert float((f_step.float() - ref_logits[1 + step_idx].float()).abs().max().item()) <= 3e-2
             tok_last = int(f_step.argmax().item())
 
         # Full reset determinism (when cache already warm or after reset)
@@ -771,7 +775,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         assert fast_engine.stats().nvme_misses == 0
         replay_pre = fast_engine.prefill(prompt, chunk_size=4)
         assert torch.equal(replay_pre.argmax(dim=-1), ref_pre.argmax(dim=-1))
-        assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 1e-2
+        assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 3e-2
 
 
 @pytest.mark.parametrize("device", DEVICES)
