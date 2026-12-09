@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from .config import Qwen4Config
 from .io import MAX_QUEUE_DEPTH
+from .pinned import host_empty
 from .quant import ExpertSlotLayout, QuantTensor, QuantType, ref_quant_linear
 
 if TYPE_CHECKING:
@@ -286,12 +287,15 @@ class ResidencyManager:
         self._is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
         self.vram_bank = torch.empty((self.vram_slots, slot_bytes), dtype=torch.uint8, device=self.device)
         self.staging = torch.empty((self.staging_slots, slot_bytes), dtype=torch.uint8, device=self.device)
-        self.ram_tier = torch.empty((self.ram_slots, slot_bytes), dtype=torch.uint8, pin_memory=self._is_cuda)
-        self._demand_bounce = torch.zeros((bounce_slots, slot_bytes), dtype=torch.uint8, pin_memory=self._is_cuda)
+        pin = self._is_cuda
+
+        def host_slots(count: int) -> torch.Tensor:
+            return host_empty(count * slot_bytes, pin=pin).view(count, slot_bytes)
+
+        self.ram_tier = host_slots(self.ram_slots)
+        self._demand_bounce = host_slots(bounce_slots)
         self._prefetch_bounce: list[torch.Tensor] = (
-            [torch.zeros((bounce_slots, slot_bytes), dtype=torch.uint8, pin_memory=self._is_cuda) for _ in range(2)]
-            if self.prefetch
-            else []
+            [host_slots(bounce_slots) for _ in range(2)] if self.prefetch else []
         )
 
         self._copy_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device) if self._is_cuda else None

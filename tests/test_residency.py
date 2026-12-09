@@ -14,7 +14,9 @@ from qwen4_ssd.model import ExpertOffset
 from qwen4_ssd.quant import QuantTensor, QuantType, ref_moe
 
 
-def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, top_k: int = 2) -> Qwen4Config:
+def _make_tiny_residency_config(
+    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 64
+) -> Qwen4Config:
     return Qwen4Config(
         vocab_size=64,
         hidden_size=256,
@@ -39,7 +41,7 @@ def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, to
         hc_lowrank=32,
         num_experts=num_experts,
         num_experts_per_tok=top_k,
-        moe_intermediate_size=64,
+        moe_intermediate_size=moe_intermediate_size,
         shared_expert_intermediate_size=64,
     )
 
@@ -368,8 +370,12 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
                 torch.testing.assert_close(o1, ref_moe(x, ref_l1, l1_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
 
 
-def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2) -> Qwen4Config:
-    cfg = _make_tiny_residency_config(num_layers=4, num_experts=num_experts, top_k=top_k)
+def _build_tiny_tier3_gguf(
+    path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2, moe_intermediate_size: int = 64
+) -> Qwen4Config:
+    cfg = _make_tiny_residency_config(
+        num_layers=4, num_experts=num_experts, top_k=top_k, moe_intermediate_size=moe_intermediate_size
+    )
     cfg.ple_layer_ids = (2,)
     cfg.ple_embed_dim = 512
     cfg.ple_conv_kernel_size = 4
@@ -1162,3 +1168,57 @@ def test_default_ram_tier_leaves_the_reserve_free() -> None:
     args = {"total_bytes": 8 * gib, "cgroup_max_bytes": None, "overhead_bytes": 2 * gib}
     assert default_ram_tier_budget_bytes(available_bytes=gib, **args) == 0
     assert default_ram_tier_budget_bytes(available_bytes=5 * gib // 2, **args) == gib // 2
+
+
+def _rss_mib() -> float:
+    with open("/proc/self/status") as status:
+        return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 1024
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned host memory needs CUDA")
+def test_engine_ram_tier_pins_the_requested_size_not_the_next_power_of_two(tmp_path: Path) -> None:
+    from qwen4_ssd import Engine, load_gguf
+
+    gguf_path = tmp_path / "pinned_exact.gguf"
+    # ~0.43 MiB per expert slot and 48 slots, so a 19 MiB RAM tier is far from a power of two (32 MiB).
+    _build_tiny_tier3_gguf(gguf_path, num_experts=12, top_k=2, moe_intermediate_size=1024)
+    requested_mib = 19.0
+
+    def engine_rss_growth_mib(ram_cache_mb: float) -> float:
+        with load_gguf(
+            gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=True, verify=False
+        ) as model:
+            before = _rss_mib()
+            with Engine(
+                model,
+                max_seq_len=64,
+                kv_dtype=torch.bfloat16,
+                residency=True,
+                vram_cache_mb=0.0,
+                ram_cache_mb=ram_cache_mb,
+                prefetch=False,
+            ):
+                return _rss_mib() - before
+
+    engine_rss_growth_mib(0.0)  # warm up one-off CUDA/Triton initialisation
+    ram_tier_mib = engine_rss_growth_mib(requested_mib) - engine_rss_growth_mib(0.0)
+
+    assert ram_tier_mib == pytest.approx(requested_mib, abs=1.5)
+
+    # Host-to-GPU copies out of the RAM tier still reproduce the reference tokens (Tier 3 parity).
+    prompt = [5, 17, 2, 29, 41, 7]
+    with (
+        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False) as rm,
+        Engine(rm, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref,
+        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=True, verify=False) as fm,
+        Engine(
+            fm, max_seq_len=64, kv_dtype=torch.bfloat16, residency=True, vram_cache_mb=0.0, ram_cache_mb=requested_mib
+        ) as fast,
+    ):
+        tok_ref, tok_fast = (int(e.prefill(prompt)[-1].argmax().item()) for e in (ref, fast))
+        for _ in range(6):
+            assert tok_fast == tok_ref
+            r, f = ref.decode_step(tok_ref), fast.decode_step(tok_fast)
+            assert float((f.float() - r.float()).abs().max().item()) <= 1e-2
+            tok_ref, tok_fast = int(r.argmax().item()), int(f.argmax().item())
+        assert fast.stats().ram_hits > 0
