@@ -14,3 +14,7 @@ Headline benchmarks run on the exact same **Pinned GGUF** (`PLE table` active, *
 - **Keep unforced free-running Tier 2 parity or mimic `llama.cpp` CUDA's fused `Q8_1` reductions**: brittle and unachievable even between `llama.cpp` CPU and `llama.cpp` CUDA (`0.9735`) or CUDA fused vs. unfused (`0.9871`).
 - **Keep `BF16` activations/`KV cache` as the Tier 3 default**: fails deterministic `≤ 1e-2` **Parity** even with forced expert choices (`max_abs = 0.24170`).
 - **Report only warm depth-0 `tg128` numbers**: hides cold-start SSD latency and **Sparse-attention layer** behavior above `indexer_budget: 2048`.
+
+## Amended by ADR-0007 (2026-12-09)
+
+The headline speed is now the **Headline benchmark** on real chat prompts; the benchmarks above stay in the full report. Free-running perplexity and KL divergence against `llama.cpp` are added as the published parity evidence.

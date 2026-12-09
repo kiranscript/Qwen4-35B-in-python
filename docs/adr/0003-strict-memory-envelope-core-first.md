@@ -12,3 +12,11 @@ v1 targets Linux/WSL2 under a hard, verified **Memory envelope** (`≤ 4 GiB` VR
 
 The size target was not met: the core is about 6,700 lines of Python and Triton (without blank lines, comments or
 docstrings) plus 119 lines of C. The envelope and the scope decisions above stand.
+
+## Amended by ADR-0007 (2026-12-09)
+
+The RAM half of the envelope means a 6 GiB machine with the engine under a swapless cgroup cap of 4.25 GiB. The line count is a target for a tiny engine, not a hard cap.
+
+## MTP rejected (2026-12-09)
+
+The **MTP head** is dropped from the roadmap, not deferred. Measured on the reference machine, verifying two tokens at once needs 1.92× the SSD reads of one token (273 vs 142 **Routed experts**), so once per-token overhead is gone it gains 0–10% at best, for 250–350 lines of rollback state.
