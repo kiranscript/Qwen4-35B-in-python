@@ -1,0 +1,118 @@
+{
+  "benchmark": "prefill",
+  "valid": true,
+  "invalid_reasons": [],
+  "power": {
+    "ac_online": true
+  },
+  "memory_cap_bytes": 4563402752,
+  "model": "/home/kiran/.cache/huggingface/hub/models--bartowski--Qwen4-35B-A3B-GGUF/snapshots/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q4_0.gguf",
+  "device": "cuda",
+  "max_context": 4608,
+  "pp_tokens": 512,
+  "pp_tok_s": 46.83251795827128,
+  "short_prompt_ttft_seconds": 4.098100856121164,
+  "pp": {
+    "tokens": 512,
+    "runs": [
+      {
+        "seconds": 11.726957638995373,
+        "nvme_misses": 7920,
+        "nvme_bytes_read": 14079967744,
+        "peak_vram_bytes": 3210090496,
+        "peak_rss_bytes": 3079868416,
+        "tok_s": 43.66008778759962
+      },
+      {
+        "seconds": 10.544837826004368,
+        "nvme_misses": 7920,
+        "nvme_bytes_read": 14079967744,
+        "peak_vram_bytes": 3210090496,
+        "peak_rss_bytes": 3090878464,
+        "tok_s": 48.55456370674277
+      },
+      {
+        "seconds": 10.525928572998964,
+        "nvme_misses": 7920,
+        "nvme_bytes_read": 14079967744,
+        "peak_vram_bytes": 3210090496,
+        "peak_rss_bytes": 3090878464,
+        "tok_s": 48.64178931570738
+      }
+    ]
+  },
+  "short_prompts": [
+    {
+      "name": "coding",
+      "prompt_tokens": 47,
+      "ttft_seconds": 3.6460997379908804,
+      "nvme_misses": 3867,
+      "nvme_bytes_read": 6877071424,
+      "peak_vram_bytes": 3046260736,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "story",
+      "prompt_tokens": 41,
+      "ttft_seconds": 3.153426099990611,
+      "nvme_misses": 3258,
+      "nvme_bytes_read": 5795851584,
+      "peak_vram_bytes": 3045190656,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "science_explanation",
+      "prompt_tokens": 42,
+      "ttft_seconds": 3.3814878949924605,
+      "nvme_misses": 3543,
+      "nvme_bytes_read": 6302904768,
+      "peak_vram_bytes": 3045411840,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "maths",
+      "prompt_tokens": 60,
+      "ttft_seconds": 3.8618577110028127,
+      "nvme_misses": 4006,
+      "nvme_bytes_read": 7126319232,
+      "peak_vram_bytes": 3051507712,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "non_english",
+      "prompt_tokens": 47,
+      "ttft_seconds": 3.197985733000678,
+      "nvme_misses": 3311,
+      "nvme_bytes_read": 5891344448,
+      "peak_vram_bytes": 3046260736,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "multi_turn_dialogue",
+      "prompt_tokens": 115,
+      "ttft_seconds": 5.143137844002922,
+      "nvme_misses": 5005,
+      "nvme_bytes_read": 8900430592,
+      "peak_vram_bytes": 3070056448,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "summarise_paragraph",
+      "prompt_tokens": 157,
+      "ttft_seconds": 5.961850444989977,
+      "nvme_misses": 5780,
+      "nvme_bytes_read": 10282313600,
+      "peak_vram_bytes": 3085519360,
+      "peak_rss_bytes": 3090878464
+    },
+    {
+      "name": "reasoning_puzzle",
+      "prompt_tokens": 80,
+      "ttft_seconds": 4.4389613829989685,
+      "nvme_misses": 4533,
+      "nvme_bytes_read": 8063243200,
+      "peak_vram_bytes": 3059713536,
+      "peak_rss_bytes": 3090878464
+    }
+  ]
+}
