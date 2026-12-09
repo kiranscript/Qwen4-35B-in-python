@@ -159,19 +159,24 @@ def _compute_slots(
 def _compute_prefill_batches(
     mgr: ResidencyManager,
     x: torch.Tensor,
-    batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    pool: torch.Tensor,
+    slots: Sequence[int],
+    counts: Sequence[int],
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
     down_quant_type: QuantType,
     *,
+    top_k: int,
     head_offset: int,
-    out_dtype: torch.dtype = torch.float64,
-) -> torch.Tensor:
-    out = torch.zeros_like(x, dtype=torch.float64)
-    for slot, rows, weights in batches:
-        if not rows.numel():
-            continue
-        y = _swiglu(x.index_select(0, rows), *_slot_weights(mgr, slot, down_quant_type, head_offset))
-        out.index_add_(0, rows, (y * weights.float()[:, None]).double())
-    return out.to(out_dtype)
+    out: torch.Tensor,
+) -> None:
+    start = 0
+    for slot, count in zip(slots, counts, strict=True):
+        routes = slice(start, start + count)
+        start += count
+        rows = (route_ids[routes] // top_k).long()
+        y = _swiglu(x.index_select(0, rows), *_slot_weights(mgr, pool[slot], down_quant_type, head_offset))
+        out.index_add_(0, rows, (y * route_weights[routes].float()[:, None]).double())
 
 
 def _eager_residency(mgr: ResidencyManager) -> None:
@@ -330,10 +335,8 @@ def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     def linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         return kernel_linear(x, w, out_dtype=out_dtype) if x.is_cuda else ref_quant_linear(x, w, out_dtype=out_dtype)
 
-    def batches(self: ResidencyManager, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return (
-            kernel_batches(self, *args, **kwargs) if self._is_cuda else _compute_prefill_batches(self, *args, **kwargs)
-        )
+    def batches(self: ResidencyManager, *args: Any, **kwargs: Any) -> None:
+        (kernel_batches if self._is_cuda else _compute_prefill_batches)(self, *args, **kwargs)
 
     monkeypatch.setattr(QuantLinear, "forward", forward)
     monkeypatch.setattr(GatedDeltaNet, "_scan", staticmethod(scan))

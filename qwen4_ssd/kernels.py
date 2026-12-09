@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 import torch
 import triton
@@ -726,54 +725,230 @@ def triton_moe_decode(
     return weighted.double().sum(dim=0).to(out_dtype)
 
 
-@dataclass(frozen=True)
-class ExpertBatch:
-    """A bank or staging slot and the tokens routed to it in this prefill chunk."""
+@triton.jit
+def _prefill_slot_base(
+    bank: tl.tensor,
+    staging: tl.tensor,
+    slot: tl.tensor,
+    bank_count: tl.tensor,
+    bank_stride: tl.tensor,
+    staging_stride: tl.tensor,
+    head: tl.tensor,
+) -> tl.tensor:
+    if slot < bank_count:
+        base = bank + slot * bank_stride
+    else:
+        base = staging + (slot - bank_count) * staging_stride
+    return base + head
 
-    slot: torch.Tensor
-    token_ids: torch.Tensor
-    route_weights: torch.Tensor
+
+@triton.jit
+def _prefill_dequant_q4(
+    w_row_ptrs: tl.tensor, kb: tl.tensor, n_mask: tl.tensor, j_offs: tl.tensor, IS_Q4_1: tl.constexpr
+) -> tuple[tl.tensor, tl.tensor]:
+    """The low and high nibble halves of block ``kb`` of each weight row, dequantized to float32."""
+    BLOCK_BYTES: tl.constexpr = 20 if IS_Q4_1 else 18
+    QS_OFF: tl.constexpr = 4 if IS_Q4_1 else 2
+    blk_ptrs = w_row_ptrs + kb * BLOCK_BYTES
+    d = _load_fp16_from_u8(blk_ptrs, n_mask)
+    qs = tl.load(blk_ptrs[:, None] + (QS_OFF + j_offs[None, :]), mask=n_mask[:, None], other=0)
+    if IS_Q4_1:
+        m_val = _load_fp16_from_u8(blk_ptrs + 2, n_mask)
+        return (qs & 0x0F).to(tl.float32) * d[:, None] + m_val[:, None], (qs >> 4).to(tl.float32) * d[:, None] + m_val[
+            :, None
+        ]
+    return ((qs & 0x0F).to(tl.float32) - 8.0) * d[:, None], ((qs >> 4).to(tl.float32) - 8.0) * d[:, None]
+
+
+@triton.jit
+def _prefill_gate_up_kernel(
+    x: tl.tensor,
+    bank: tl.tensor,
+    staging: tl.tensor,
+    tiles: tl.tensor,
+    route_ids: tl.tensor,
+    hidden: tl.tensor,
+    bank_count: tl.tensor,
+    bank_stride: tl.tensor,
+    staging_stride: tl.tensor,
+    x_stride: tl.tensor,
+    head: tl.tensor,
+    HIDDEN: tl.constexpr,
+    INTERMEDIATE: tl.constexpr,
+    UP_OFFSET: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """``silu(x @ gate^T) * (x @ up^T)`` for one tile of up to BLOCK_M routes of one expert."""
+    tile = tl.program_id(1)
+    slot = tl.load(tiles + tile * 3).to(tl.int64)
+    row0 = tl.load(tiles + tile * 3 + 1)
+    rows = tl.load(tiles + tile * 3 + 2)
+    base = _prefill_slot_base(bank, staging, slot, bank_count, bank_stride, staging_stride, head)
+
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < rows
+    tokens = tl.load(route_ids + row0 + m_offs, mask=m_mask, other=0) // TOP_K
+    x_rows = x + tokens[:, None].to(tl.int64) * x_stride
+    n_offs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < INTERMEDIATE
+    gate_rows = base + n_offs.to(tl.int64) * (HIDDEN // 32 * 18)
+    up_rows = gate_rows + UP_OFFSET
+    j_offs = tl.arange(0, 16)
+    gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(0, HIDDEN // 32):
+        x_lo = tl.load(x_rows + (kb * 32 + j_offs[None, :]), mask=m_mask[:, None], other=0.0).to(tl.float32)
+        x_hi = tl.load(x_rows + (kb * 32 + 16 + j_offs[None, :]), mask=m_mask[:, None], other=0.0).to(tl.float32)
+        w_lo, w_hi = _prefill_dequant_q4(gate_rows, kb, n_mask, j_offs, False)
+        gate = tl.dot(x_lo, tl.trans(w_lo), acc=gate, input_precision="ieee")
+        gate = tl.dot(x_hi, tl.trans(w_hi), acc=gate, input_precision="ieee")
+        w_lo, w_hi = _prefill_dequant_q4(up_rows, kb, n_mask, j_offs, False)
+        up = tl.dot(x_lo, tl.trans(w_lo), acc=up, input_precision="ieee")
+        up = tl.dot(x_hi, tl.trans(w_hi), acc=up, input_precision="ieee")
+    out_ptrs = hidden + (row0 + m_offs[:, None]).to(tl.int64) * INTERMEDIATE + n_offs[None, :]
+    tl.store(out_ptrs, gate * tl.sigmoid(gate) * up, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def _prefill_down_kernel(
+    hidden: tl.tensor,
+    bank: tl.tensor,
+    staging: tl.tensor,
+    tiles: tl.tensor,
+    route_weights: tl.tensor,
+    routed: tl.tensor,
+    bank_count: tl.tensor,
+    bank_stride: tl.tensor,
+    staging_stride: tl.tensor,
+    head: tl.tensor,
+    HIDDEN: tl.constexpr,
+    INTERMEDIATE: tl.constexpr,
+    DOWN_OFFSET: tl.constexpr,
+    DOWN_ROW_BYTES: tl.constexpr,
+    Q4_1_DOWN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """``route_weight * (hidden @ down^T)`` for one tile of up to BLOCK_M routes of one expert."""
+    tile = tl.program_id(1)
+    slot = tl.load(tiles + tile * 3).to(tl.int64)
+    row0 = tl.load(tiles + tile * 3 + 1)
+    rows = tl.load(tiles + tile * 3 + 2)
+    base = _prefill_slot_base(bank, staging, slot, bank_count, bank_stride, staging_stride, head) + DOWN_OFFSET
+
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < rows
+    h_rows = hidden + (row0 + m_offs[:, None]).to(tl.int64) * INTERMEDIATE
+    n_offs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < HIDDEN
+    down_rows = base + n_offs.to(tl.int64) * DOWN_ROW_BYTES
+    j_offs = tl.arange(0, 16)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(0, INTERMEDIATE // 32):
+        x_lo = tl.load(h_rows + (kb * 32 + j_offs[None, :]), mask=m_mask[:, None], other=0.0)
+        x_hi = tl.load(h_rows + (kb * 32 + 16 + j_offs[None, :]), mask=m_mask[:, None], other=0.0)
+        w_lo, w_hi = _prefill_dequant_q4(down_rows, kb, n_mask, j_offs, Q4_1_DOWN)
+        acc = tl.dot(x_lo, tl.trans(w_lo), acc=acc, input_precision="ieee")
+        acc = tl.dot(x_hi, tl.trans(w_hi), acc=acc, input_precision="ieee")
+    weight = tl.load(route_weights + row0 + m_offs, mask=m_mask, other=0.0)
+    out_ptrs = routed + (row0 + m_offs[:, None]).to(tl.int64) * HIDDEN + n_offs[None, :]
+    tl.store(out_ptrs, acc * weight[:, None], mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def _prefill_sum_routes_kernel(
+    routed: tl.tensor,
+    route_of: tl.tensor,
+    out: tl.tensor,
+    HIDDEN: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+) -> None:
+    """Add each token's routed rows to its float64 row of ``out`` in route order, so timing never changes the sum."""
+    token = tl.program_id(0)
+    h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < HIDDEN
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float64)
+    for k in range(TOP_K):
+        row = tl.load(route_of + token * TOP_K + k)
+        if row >= 0:
+            acc += tl.load(routed + row.to(tl.int64) * HIDDEN + h_offs, mask=h_mask, other=0.0).to(tl.float64)
+    out_ptrs = out + token.to(tl.int64) * HIDDEN + h_offs
+    tl.store(out_ptrs, tl.load(out_ptrs, mask=h_mask, other=0.0) + acc, mask=h_mask)
+
+
+PREFILL_BLOCK_M = 16
+PREFILL_BLOCK_N = 64
 
 
 def triton_moe_prefill(
     x: torch.Tensor,
-    batches: Iterable[ExpertBatch],
+    bank: torch.Tensor,
+    staging: torch.Tensor,
+    slot_ids: Sequence[int],
+    route_counts: Sequence[int],
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
     layout: ExpertSlotLayout,
     down_quant_type: QuantType,
     *,
+    top_k: int,
     head_offset: int = 0,
+    out: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Accumulate a routed sum in float64, consuming one resident or streamed expert batch at a time.
+    """Run several experts over the tokens routed to them, in one indexed launch per matrix, and sum per token.
 
-    ``head_offset`` is the layer's head offset: where, within its region of the slot, each matrix starts.
+    ``slot_ids[e]`` is expert ``e``'s slot (bank rows first, then staging rows, as in :func:`triton_moe_decode`) and
+    ``route_counts[e]`` how many routes it serves. ``route_ids`` and ``route_weights`` hold those routes grouped
+    by expert in that order; a route ID is ``token * top_k + k`` for the token's k-th choice. The routed sum is
+    accumulated in float64, per token in route order, and added into ``out`` when given.
     """
     if not 0 <= head_offset < PAGE_BYTES:
         raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     h, i = layout.hidden_size, layout.intermediate_size
-    if not x.is_cuda or x.ndim != 2 or x.shape[1] != h or not x.is_floating_point():
+    if not x.is_cuda or x.ndim != 2 or x.shape[1] != h or not x.is_floating_point() or x.stride(1) != 1:
         raise ValueError("Expected a floating-point CUDA matrix of tokens matching the layout's hidden size.")
-    out = torch.zeros_like(x, dtype=torch.float64)
-    for batch in batches:
-        slot, rows, weights = batch.slot, batch.token_ids, batch.route_weights
-        if slot.shape != (layout.slot_bytes,) or slot.dtype != torch.uint8 or not slot.is_contiguous():
-            raise ValueError("Expected a contiguous packed uint8 Expert slot.")
-        if any(t.device != x.device for t in (slot, rows, weights)):
-            raise ValueError("Slot, token IDs and weights must be on the activation device.")
-        if rows.ndim != 1 or rows.shape != weights.shape or rows.dtype not in (torch.int32, torch.int64):
-            raise ValueError("Expected one integer token ID and weight per routed row.")
-        if not weights.is_floating_point():
-            raise ValueError("Expected floating-point route weights.")
-        if not rows.numel():
-            continue
-
-        gate_raw, up_raw, down_raw = layout.matrices(slot, head_offset, down_quant_type)
-        gate = QuantTensor.from_raw(gate_raw, layout.gate_quant_type, i, h)
-        up = QuantTensor.from_raw(up_raw, layout.up_quant_type, i, h)
-        down = QuantTensor.from_raw(down_raw, down_quant_type, h, i)
-        tokens = x.index_select(0, rows)
-        g = triton_quant_linear(tokens, gate, out_dtype=torch.float32)
-        u = triton_quant_linear(tokens, up, out_dtype=torch.float32)
-        y = triton_quant_linear(torch.nn.functional.silu(g) * u, down, out_dtype=torch.float32)
-        out.index_add_(0, rows, (y * weights.float()[:, None]).double())
-    return out.to(out_dtype)
+    for pool in (bank, staging):
+        if pool.device != x.device or pool.dtype != torch.uint8 or pool.ndim != 2:
+            raise ValueError("Expected a 2D uint8 slot pool on the activation device.")
+        if pool.shape[1] != layout.slot_bytes or pool.stride(1) != 1:
+            raise ValueError("Pool rows must contain contiguous bytes matching the slot layout.")
+    routes = sum(route_counts)
+    if len(slot_ids) != len(route_counts) or route_ids.shape != (routes,) or route_weights.shape != (routes,):
+        raise ValueError("Expected one slot ID and route count per expert, and one route ID and weight per route.")
+    if route_ids.dtype != torch.int32 or not route_weights.is_floating_point():
+        raise ValueError("Expected int32 route IDs and floating-point route weights.")
+    if any(t.device != x.device for t in (route_ids, route_weights)):
+        raise ValueError("Route IDs and weights must be on the activation device.")
+    if any(not 0 <= slot < len(bank) + len(staging) for slot in slot_ids):
+        raise ValueError("Expert slot ID out of range.")
+    result = torch.zeros(x.shape, dtype=torch.float64, device=x.device) if out is None else out
+    if routes:
+        tiles, start = [], 0
+        for slot, count in zip(slot_ids, route_counts, strict=True):
+            tiles += [
+                (slot, row0, min(PREFILL_BLOCK_M, start + count - row0))
+                for row0 in range(start, start + count, PREFILL_BLOCK_M)
+            ]
+            start += count
+        tile_table = torch.tensor(tiles, dtype=torch.int32).to(x.device)
+        weights = route_weights.float().contiguous()
+        hidden = torch.empty((routes, i), dtype=torch.float32, device=x.device)
+        routed = torch.empty((routes, h), dtype=torch.float32, device=x.device)
+        route_of = torch.full((x.shape[0] * top_k,), -1, dtype=torch.int32, device=x.device)
+        route_of[route_ids.long()] = torch.arange(routes, dtype=torch.int32, device=x.device)
+        strides = (len(bank), bank.stride(0), staging.stride(0))
+        _prefill_gate_up_kernel[(triton.cdiv(i, PREFILL_BLOCK_N), len(tiles))](
+            x, bank, staging, tile_table, route_ids, hidden, *strides, x.stride(0), head_offset,
+            h, i, layout.up_offset, top_k, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
+        )  # fmt: skip
+        _prefill_down_kernel[(triton.cdiv(h, PREFILL_BLOCK_N), len(tiles))](
+            hidden, bank, staging, tile_table, weights, routed, *strides, head_offset,
+            h, i, layout.down_offset, layout.down_row_bytes(down_quant_type),
+            down_quant_type == QuantType.Q4_1, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
+        )  # fmt: skip
+        _prefill_sum_routes_kernel[(x.shape[0], triton.cdiv(h, 256))](routed, route_of, result, h, top_k, 256)
+    return result if out is not None else result.to(out_dtype)

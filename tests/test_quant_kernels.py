@@ -550,6 +550,7 @@ def _expert_pools(
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
 def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType, head_offset: int) -> None:
     from qwen4_ssd.kernels import triton_moe_decode
+
     layout = ExpertSlotLayout(2048, 512)
     experts, bank, staging = _expert_pools(layout, down_type, head_offset)
     gen = torch.Generator(device="cuda").manual_seed(4323)
@@ -563,11 +564,29 @@ def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType, head_
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-3)
 
 
+def _grouped_routes(
+    ids: torch.Tensor, weights: torch.Tensor, slot_of_expert: dict[int, int]
+) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor]:
+    """Group a ``(tokens, top_k)`` routing by expert: slot IDs, routes per expert, route IDs, route weights."""
+    top_k = ids.shape[1]
+    slot_ids, counts, route_ids, route_weights = [], [], [], []
+    for expert, slot in slot_of_expert.items():
+        tokens, ks = torch.where(ids == expert)
+        if not tokens.numel():
+            continue
+        slot_ids.append(slot)
+        counts.append(tokens.numel())
+        route_ids.append(tokens * top_k + ks)
+        route_weights.append(weights[tokens, ks])
+    return slot_ids, counts, torch.cat(route_ids).int(), torch.cat(route_weights)
+
+
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required for batched MoE")
 @pytest.mark.parametrize("head_offset", HEAD_OFFSETS)
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
-def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantType, head_offset: int) -> None:
-    from qwen4_ssd.kernels import ExpertBatch, triton_moe_prefill
+def test_batched_prefill_runs_every_experts_tokens_in_one_indexed_pass(down_type: QuantType, head_offset: int) -> None:
+    from qwen4_ssd.kernels import triton_moe_prefill
+
     layout = ExpertSlotLayout(2048, 512)
     experts, bank, staging = _expert_pools(layout, down_type, head_offset)
     gen = torch.Generator(device="cuda").manual_seed(4324)
@@ -575,11 +594,13 @@ def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantTy
     weights = torch.rand((19, 2), device="cuda", generator=gen).softmax(dim=1)
     # One expert spans two GEMM tiles, one receives a single token, and one is idle.
     ids = torch.tensor([[1, 0], [0, 2]] + [[1, 0], [0, 1]] * 8 + [[0, 1]], device="cuda")
-    batches = []
-    for idx, slot in enumerate((staging[1], bank[0], staging[0], bank[1])):
-        rows, routes = torch.where(ids == idx)
-        batches.append(ExpertBatch(slot, rows, weights[rows, routes]))
-    actual = triton_moe_prefill(x, iter(batches), layout, down_type, head_offset=head_offset)
+    # Logical experts 0..3 sit in staging[1], bank[0], staging[0], bank[1]; bank slot IDs come first.
+    slot_of_expert = {0: len(bank) + 1, 1: 0, 2: len(bank), 3: 1}
+    slot_ids, counts, route_ids, route_weights = _grouped_routes(ids, weights, slot_of_expert)
+    actual = triton_moe_prefill(
+        x, bank, staging, slot_ids, counts, route_ids, route_weights, layout, down_type,
+        top_k=2, head_offset=head_offset,
+    )  # fmt: skip
     torch.testing.assert_close(actual, ref_moe(x, experts, ids, weights), rtol=0, atol=1e-3)
 
 
@@ -587,6 +608,7 @@ def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantTy
 @pytest.mark.parametrize("use_staging", [False, True], ids=["bank-only", "staging-only"])
 def test_indexed_decode_can_run_one_pool_while_the_other_is_empty(use_staging: bool) -> None:
     from qwen4_ssd.kernels import triton_moe_decode
+
     layout = ExpertSlotLayout(64, 32)
     experts, bank, staging = _expert_pools(layout, QuantType.Q4_1)
     x = torch.arange(64, device="cuda", dtype=torch.bfloat16) / 8
