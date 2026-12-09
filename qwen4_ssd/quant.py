@@ -9,7 +9,6 @@ from typing import overload
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 
 class QuantType(IntEnum):
@@ -39,9 +38,6 @@ QUANT_SPECS: dict[QuantType, QuantSpec] = {
 }
 
 GPU_QUANT_TYPES: frozenset[QuantType] = frozenset({QuantType.Q4_0, QuantType.Q4_1, QuantType.Q8_0, QuantType.Q6_K})
-
-_REF_CHUNK_ELEMS = 32_000_000
-_REF_CHUNK_ROWS = 16_384
 
 
 def quant_type_from_ggml(ggml_type: int | QuantType) -> QuantType:
@@ -467,68 +463,3 @@ def dequantize_q4_0_rows(
         return deq_t.reshape(*idx_shape_t, int(deq_t.shape[-1]))
 
     raise TypeError(f"Expected numpy.ndarray or torch.Tensor, got {type(table).__name__}.")
-
-
-def ref_quant_linear(
-    x: torch.Tensor,
-    w: QuantTensor,
-    *,
-    out_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """Readable PyTorch dequant reference for ``x @ W^T`` with ``FP32`` accumulation."""
-    if x.shape[-1] != w.in_features:
-        raise ValueError(f"Expected x.shape[-1] == {w.in_features}, got {x.shape[-1]}.")
-    target_dtype = x.dtype if out_dtype is None else out_dtype
-    lead_shape = tuple(int(d) for d in x.shape[:-1])
-    x_2d = x.reshape(-1, w.in_features).to(torch.float32)
-
-    if w.out_features * w.in_features <= _REF_CHUNK_ELEMS:
-        w_f32 = dequantize_weight(w, dtype=torch.float32)
-        out_f32 = F.linear(x_2d, w_f32)
-    else:
-        chunks = [
-            F.linear(
-                x_2d,
-                dequantize_weight(
-                    QuantTensor(
-                        data=w.data[start : min(start + _REF_CHUNK_ROWS, w.out_features)],
-                        quant_type=w.quant_type,
-                        out_features=min(start + _REF_CHUNK_ROWS, w.out_features) - start,
-                        in_features=w.in_features,
-                    ),
-                    dtype=torch.float32,
-                ),
-            )
-            for start in range(0, w.out_features, _REF_CHUNK_ROWS)
-        ]
-        out_f32 = torch.cat(chunks, dim=-1)
-
-    return out_f32.to(target_dtype).reshape(*lead_shape, w.out_features)
-
-
-def ref_moe(
-    x: torch.Tensor,
-    experts: Sequence[tuple[QuantTensor, QuantTensor, QuantTensor]],
-    expert_ids: torch.Tensor,
-    route_weights: torch.Tensor,
-) -> torch.Tensor:
-    """FP32 PyTorch reference for the routed sum. IDs index logical (gate, up, down) triplets."""
-    if expert_ids.shape != route_weights.shape or expert_ids.shape[:-1] != x.shape[:-1]:
-        raise ValueError("Expected one expert ID and route weight per token and route.")
-    if expert_ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Expected integer expert IDs.")
-    if ((expert_ids < 0) | (expert_ids >= len(experts))).any():
-        raise ValueError("Expert ID out of range.")
-    tokens = x.reshape(-1, x.shape[-1])
-    ids = expert_ids.reshape(tokens.size(0), expert_ids.shape[-1])
-    weights = route_weights.reshape_as(ids).float()
-    out = torch.zeros_like(tokens, dtype=torch.float64)
-    for expert_id, (gate, up, down) in enumerate(experts):
-        rows, routes = torch.where(ids == expert_id)
-        if rows.numel():
-            batch = tokens[rows]
-            g = ref_quant_linear(batch, gate, out_dtype=torch.float32)
-            u = ref_quant_linear(batch, up, out_dtype=torch.float32)
-            y = ref_quant_linear(F.silu(g) * u, down, out_dtype=torch.float32)
-            out.index_add_(0, rows, (weights[rows, routes, None] * y).double())
-    return out.float().reshape_as(x)

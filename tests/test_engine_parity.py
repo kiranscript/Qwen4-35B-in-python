@@ -24,6 +24,7 @@ FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset(
         "pytest",
         "cli",
         "benchmarks",
+        "bench",
         "vllm",
         "sglang",
         "flash_linear_attention",
@@ -66,7 +67,7 @@ def test_cli_help_and_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
 
     root_res = subprocess.run([str(cli_bin), "--help"], capture_output=True, text=True, check=False)
     assert root_res.returncode == 0
-    for subcmd in ("generate", "bench-ssd", "benchmark"):
+    for subcmd in ("generate", "bench-ssd"):
         assert subcmd in root_res.stdout
         sub_res = subprocess.run([str(cli_bin), subcmd, "--help"], capture_output=True, text=True, check=False)
         assert sub_res.returncode == 0

@@ -21,7 +21,6 @@ from .quant import (
     QuantType,
     dequantize_q4_0_rows,
     dequantize_weight,
-    ref_quant_linear,
     row_bytes,
 )
 from .state import DeltaNetState, Qwen4State, SparseAttentionState
@@ -60,10 +59,9 @@ def _triton_quant_linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dt
 class QuantLinear(nn.Module):
     """Linear projection backed by a ``QuantTensor`` (``Q4_0``, ``Q4_1``, ``Q8_0``, or ``Q6_K``)."""
 
-    def __init__(self, weight: QuantTensor, *, use_triton: bool = True) -> None:
+    def __init__(self, weight: QuantTensor) -> None:
         super().__init__()
         self.weight = weight
-        self.use_triton = use_triton
         self.in_features = weight.in_features
         self.out_features = weight.out_features
 
@@ -81,9 +79,7 @@ class QuantLinear(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and self.use_triton:
-            return _triton_quant_linear(x, self.weight, out_dtype=x.dtype)
-        return ref_quant_linear(x, self.weight, out_dtype=x.dtype)
+        return _triton_quant_linear(x, self.weight, out_dtype=x.dtype)
 
 
 class CPUTokenEmbedding(nn.Module):
@@ -600,7 +596,6 @@ class GatedDeltaNet(nn.Module):
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.v_per_k = config.linear_v_per_k
         self.ssm_out_gguf_v_order = ssm_out_gguf_v_order
-        self.use_triton = True
 
         self.in_proj_qkv = nn.Linear(config.hidden_size, self.conv_dim, bias=False)
         self.in_proj_z = nn.Linear(config.hidden_size, self.value_dim, bias=False)
@@ -618,6 +613,21 @@ class GatedDeltaNet(nn.Module):
         self.ssm_a = nn.Parameter(-torch.ones(self.num_v_heads))
         self.norm = RMSNormGated(self.head_v_dim, eps=config.rms_norm_eps, activation=config.output_gate_type)
         self.out_proj = nn.Linear(self.value_dim, config.hidden_size, bias=False)
+
+    @staticmethod
+    def _scan(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gated delta rule over the chunk. Returns ``(core_out, new_recurrent_state)``."""
+        from .kernels import triton_deltanet_scan
+
+        recurrent = recurrent_state.float().contiguous()
+        return triton_deltanet_scan(q, k, v, g, beta, recurrent), recurrent
 
     def forward(self, hidden_states: torch.Tensor, state: DeltaNetState) -> torch.Tensor:
         seq_len = int(hidden_states.shape[0])
@@ -654,21 +664,7 @@ class GatedDeltaNet(nn.Module):
         k_f = _l2_norm(k.float(), eps=1e-6)
         v_f = v.float()
 
-        if q_f.is_cuda and self.use_triton:
-            from .kernels import triton_deltanet_scan
-
-            recurrent = state.recurrent_state.float().contiguous()
-            core_out = triton_deltanet_scan(q_f, k_f, v_f, g, beta, recurrent)
-        else:
-            recurrent = state.recurrent_state
-            core_out = torch.empty_like(v_f)
-            for t in range(seq_len):
-                q_t, k_t, v_t = q_f[t], k_f[t], v_f[t]
-                recurrent = recurrent * g[t].exp().unsqueeze(-1).unsqueeze(-1)
-                kv_mem = (recurrent * k_t.unsqueeze(-1)).sum(dim=-2)
-                delta = (v_t - kv_mem) * beta[t].unsqueeze(-1)
-                recurrent = recurrent + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-                core_out[t] = (recurrent * q_t.unsqueeze(-1)).sum(dim=-2)
+        core_out, recurrent = self._scan(q_f, k_f, v_f, g, beta, state.recurrent_state)
         state.recurrent_state.copy_(recurrent)
 
         normed = self.norm(
@@ -907,7 +903,6 @@ class MoEExperts(nn.Module):
         )
         self._reader: BlockReader | None = None
         self._expert_offsets: list[ExpertOffset] = []
-        self._use_triton = True
         self._scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
         self._stats_callback: Callable[[int, float], None] | None = None
 
@@ -916,7 +911,6 @@ class MoEExperts(nn.Module):
         reader: BlockReader,
         expert_offsets: Sequence[ExpertOffset],
         *,
-        use_triton: bool = True,
         scratch: dict[tuple[str, int, bool], torch.Tensor] | None = None,
         stats_callback: Callable[[int, float], None] | None = None,
     ) -> None:
@@ -927,9 +921,12 @@ class MoEExperts(nn.Module):
         self.register_parameter("down_proj", None)
         self._reader = reader
         self._expert_offsets = list(expert_offsets)
-        self._use_triton = use_triton
         self._scratch = {} if scratch is None else scratch
         self._stats_callback = stats_callback
+
+    @staticmethod
+    def _linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        return _triton_quant_linear(x, w, out_dtype=out_dtype)
 
     def _scratch_buf(self, slot: str, nbytes: int, pin: bool) -> torch.Tensor:
         key = (slot, nbytes, pin)
@@ -949,7 +946,6 @@ class MoEExperts(nn.Module):
             out = torch.zeros_like(hidden_states, dtype=torch.float64)
             dev = hidden_states.device
             pin = dev.type == "cuda"
-            linear_fn = _triton_quant_linear if (pin and self._use_triton) else ref_quant_linear
             for expert_idx in top_k_index.unique().tolist():
                 loc = self._expert_offsets[expert_idx]
                 gate_buf = self._scratch_buf("gate", loc.gate_bytes, pin)
@@ -980,9 +976,9 @@ class MoEExperts(nn.Module):
 
                 token_idx, slot_idx = torch.where(top_k_index == expert_idx)
                 x_e = hidden_states[token_idx]
-                g = linear_fn(x_e, gate_qt, out_dtype=torch.float32)
-                u = linear_fn(x_e, up_qt, out_dtype=torch.float32)
-                expert_out = linear_fn(F.silu(g) * u, down_qt, out_dtype=torch.float32)
+                g = self._linear(x_e, gate_qt, out_dtype=torch.float32)
+                u = self._linear(x_e, up_qt, out_dtype=torch.float32)
+                expert_out = self._linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
                 weighted = expert_out * top_k_weights[token_idx, slot_idx, None].float()
                 out.index_add_(0, token_idx, weighted.double())
                 del gate_qt, up_qt, down_qt
@@ -1055,7 +1051,6 @@ class MoEBlock(nn.Module):
                     top_indices,
                     top_weights,
                     down_qt,
-                    use_triton=self.experts._use_triton,
                 )
             else:
                 routed_out = residency.execute_prefill(
@@ -1064,7 +1059,6 @@ class MoEBlock(nn.Module):
                     top_indices,
                     top_weights,
                     down_qt,
-                    use_triton=self.experts._use_triton,
                 )
         else:
             routed_out = self.experts(hidden_states, top_indices, top_weights)
@@ -1204,6 +1198,8 @@ class Qwen4Model(nn.Module):
             for ple_idx, layer_idx in enumerate(config.ple_layer_indices)
         }
         self.expert_offsets: dict[tuple[int, int], ExpertOffset] = {}
+        # Per layer: file offset of its routed expert matrices modulo 4 KiB (shared by every expert).
+        self.expert_head_offsets: dict[int, int] = {}
         self._block_readers: list[BlockReader] = []
         self._from_gguf = False
         self._default_residency = True
