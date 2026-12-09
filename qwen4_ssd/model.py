@@ -1196,6 +1196,8 @@ class Qwen4Model(nn.Module):
             for ple_idx, layer_idx in enumerate(config.ple_layer_indices)
         }
         self.expert_offsets: dict[tuple[int, int], ExpertOffset] = {}
+        # Per layer: file offset of its routed expert matrices modulo 4 KiB (shared by every expert).
+        self.expert_head_offsets: dict[int, int] = {}
         self._block_readers: list[BlockReader] = []
         self._from_gguf = False
         self._default_residency = True
