@@ -28,6 +28,7 @@ GPU_LOCK_PATH = Path("~/.cache/qwen4_ssd/gpu.lock").expanduser()
 MEMORY_CAP_MB = 4352
 MEMORY_CAP_BYTES = MEMORY_CAP_MB * 1024**2
 EXIT_BATTERY = 3
+WORKER_RESULT_NAME = "worker.json"
 Runner = Callable[[list[str], dict[str, str]], int]
 
 PROMPTS_PATH = Path(__file__).with_name("headline_prompts.json")
@@ -271,10 +272,14 @@ def _worker_main(args: argparse.Namespace) -> int:
     return 0
 
 
+def cgroup_scope_argv() -> list[str]:
+    """The ``systemd-run`` prefix that puts a command in the swapless 4.25 GiB cgroup (ADR-0007)."""
+    return ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={MEMORY_CAP_MB}M", "-p", "MemorySwapMax=0"]
+
+
 def _worker_argv(args: argparse.Namespace, result_json: Path) -> list[str]:
     argv = [
-        "systemd-run", "--user", "--scope", "-q",
-        "-p", f"MemoryMax={MEMORY_CAP_MB}M", "-p", "MemorySwapMax=0",
+        *cgroup_scope_argv(),
         sys.executable, "-m", "bench.headline", "--worker", "--result-json", str(result_json),
         "--tokens", str(args.tokens), "--max-context", str(args.max_context),
     ]  # fmt: skip
@@ -289,6 +294,52 @@ def _worker_argv(args: argparse.Namespace, result_json: Path) -> list[str]:
     return argv
 
 
+def check_power(label: str, *, allow_battery: bool, power_root: Path) -> tuple[bool | None, int | None]:
+    """Return ``(ac_online, exit_code)``; the exit code is ``EXIT_BATTERY`` when the run must be refused."""
+    ac_online = ac_power_online(power_root)
+    if ac_online is False and not allow_battery:
+        print(f"{label}: refusing to run on battery; plug in or pass --allow-battery.", file=sys.stderr)
+        return ac_online, EXIT_BATTERY
+    return ac_online, None
+
+
+def run_worker_locked(
+    label: str,
+    build_argv: Callable[[Path], list[str]],
+    *,
+    lock_path: Path,
+    lock_timeout: float,
+    runner: Runner,
+    tmp_prefix: str,
+) -> tuple[int, dict[str, Any] | None]:
+    """Run a worker behind the GPU lock; ``build_argv`` gets a temp folder and the worker writes ``worker.json`` in it.
+
+    Returns ``(exit_code, worker_result)``; the result is ``None`` when the exit code is not zero.
+    """
+    try:
+        lock = _take_gpu_lock(lock_path, lock_timeout)
+    except TimeoutError as exc:
+        print(f"{label}: {exc}", file=sys.stderr)
+        return 1, None
+    with lock, tempfile.TemporaryDirectory(prefix=tmp_prefix) as tmp:
+        result_json = Path(tmp) / WORKER_RESULT_NAME
+        env = dict(os.environ)
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        rc = runner(build_argv(Path(tmp)), env)
+        if rc != 0 or not result_json.is_file():
+            print(f"{label}: worker failed (exit {rc}); it may have been killed at the memory cap.", file=sys.stderr)
+            return rc or 1, None
+        return 0, json.loads(result_json.read_text(encoding="utf-8"))
+
+
+def write_report(report: dict[str, Any], out: Path | None) -> None:
+    text = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    if out is not None:
+        out.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -300,32 +351,20 @@ def main(
     if args.worker:
         return _worker_main(args)
 
-    ac_online = ac_power_online(power_root)
-    if ac_online is False and not args.allow_battery:
-        print("headline: refusing to run on battery; plug in or pass --allow-battery.", file=sys.stderr)
-        return EXIT_BATTERY
-
-    try:
-        lock = _take_gpu_lock(lock_path, args.lock_timeout)
-    except TimeoutError as exc:
-        print(f"headline: {exc}", file=sys.stderr)
-        return 1
-    with lock, tempfile.TemporaryDirectory(prefix="qwen4_headline_") as tmp:
-        result_json = Path(tmp) / "worker.json"
-        env = dict(os.environ)
-        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-        rc = runner(_worker_argv(args, result_json), env)
-        if rc != 0 or not result_json.is_file():
-            print(f"headline: worker failed (exit {rc}); it may have been killed at the memory cap.", file=sys.stderr)
-            return rc or 1
-        worker = json.loads(result_json.read_text(encoding="utf-8"))
-
-    report = build_report(worker, ac_online=ac_online, battery_allowed=args.allow_battery)
-    text = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    if args.out is not None:
-        args.out.write_text(text, encoding="utf-8")
-    else:
-        sys.stdout.write(text)
+    ac_online, refused = check_power("headline", allow_battery=args.allow_battery, power_root=power_root)
+    if refused is not None:
+        return refused
+    rc, worker = run_worker_locked(
+        "headline",
+        lambda tmp: _worker_argv(args, tmp / WORKER_RESULT_NAME),
+        lock_path=lock_path,
+        lock_timeout=args.lock_timeout,
+        runner=runner,
+        tmp_prefix="qwen4_headline_",
+    )
+    if worker is None:
+        return rc
+    write_report(build_report(worker, ac_online=ac_online, battery_allowed=args.allow_battery), args.out)
     return 0
 
 
