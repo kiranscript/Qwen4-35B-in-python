@@ -30,19 +30,22 @@ HOST_RAM_ENVELOPE_BYTES = 6 * 1024**3
 DEFAULT_SPARE_SLOTS_PER_ROUTE = 2
 # A cache score halves every this many tokens (LFU with decay), so recent routing outweighs old routing.
 DEFAULT_DECAY_HALF_LIFE_TOKENS = 8.0
+# Lookahead prefetch reads this many of the top predicted experts of the next layer (#25 tunes it). Precision by rank,
+# measured on real traces: 0.97, 0.92, 0.87, 0.79, 0.69, 0.60, 0.50, 0.38. Never more than the model's routes per token.
+DEFAULT_PREFETCH_K = 5
 _RESCALE_ABOVE = 2.0**200
 
 ExpertKey = tuple[int, int]
 
 
 @dataclass
-class _PendingPrefetch:
-    """Lookahead reads in flight for one layer, each into a RAM slot held until the group has landed."""
+class _Lookahead:
+    """One Lookahead read in flight: an expert being read into a RAM slot that stays held until it has landed."""
 
+    slot: int
     group: int
-    slots: dict[ExpertKey, int]
     started: float
-    total_bytes: int
+    nbytes: int
     landed: bool = False
 
     def has_landed(self) -> bool:
@@ -211,6 +214,7 @@ class ResidencyManager:
         vram_cache_mb: float | None = None,
         ram_cache_mb: float | None = None,
         prefetch: bool = True,
+        prefetch_k: int = DEFAULT_PREFETCH_K,
         vram_reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
         ram_reserve_bytes: int = DEFAULT_RAM_RESERVE_BYTES,
         vram_budget_bytes: int | None = None,
@@ -235,7 +239,11 @@ class ResidencyManager:
         self.expert_offsets = expert_offsets
         self.reader = reader
         self.device = _resolve_device(device)
-        self.prefetch = bool(prefetch)
+        if isinstance(prefetch_k, bool) or not isinstance(prefetch_k, int) or prefetch_k < 0:
+            raise ValueError(f"prefetch_k must be a non-negative integer, got {prefetch_k!r}.")
+        # Lookahead is on when asked for and k > 0; it never reads more experts than a token routes to.
+        self.prefetch_k = min(prefetch_k, config.num_experts_per_tok)
+        self.prefetch = bool(prefetch) and self.prefetch_k > 0
         self.stats_callback = stats_callback
         self.decay_half_life = float(decay_half_life)
 
@@ -329,8 +337,8 @@ class ResidencyManager:
         self._ram_generation = [0] * self.ram_slots
         self._holds: list[tuple[int, int, Callable[[], bool]]] = []
         self._pinned_ram: list[int] = []  # slots in use by the operation being queued, held once it is
-        self._prefetched: set[ExpertKey] = set()  # RAM entries that arrived by Lookahead and have not been used
-        self._pending_prefetches: dict[int, _PendingPrefetch] = {}
+        self._prefetched: set[ExpertKey] = set()  # RAM entries read by Lookahead (landed or not) and not used since
+        self._lookahead: dict[ExpertKey, _Lookahead] = {}  # Lookahead reads that have not landed yet
         self._misses: list[tuple[ExpertKey, int, int]] = []  # (expert, Spare slot, RAM slot) of the last decoded layer
 
         self._experts_per_layer = config.num_experts
@@ -405,6 +413,7 @@ class ResidencyManager:
 
     def _release_holds(self) -> None:
         """Free the slots whose newest hold is done. A hold that a newer one replaced never frees anything."""
+        self._reap_lookahead()
         live = []
         for slot, generation, done in self._holds:
             if self._ram_generation[slot] != generation:
@@ -525,57 +534,53 @@ class ResidencyManager:
 
     # -- Lookahead prefetch -----------------------------------------------------------------------------------------
 
+    def _land(self, key: ExpertKey, *, record_stats: bool = True) -> None:
+        """Wait for the Lookahead read of ``key``. Its slot is freed by its hold once the group has landed."""
+        entry = self._lookahead.pop(key)
+        self._await_reads(entry.group, entry.started, entry.nbytes, record_stats=record_stats)
+        entry.landed = True
+
+    def _reap_lookahead(self) -> None:
+        """Collect the Lookahead reads that have finished on their own (wrong guesses end here), without blocking."""
+        for key in [key for key, entry in self._lookahead.items() if self.reader.done(entry.group)]:
+            self._land(key, record_stats=False)
+
     def _land_prefetch(self, target_layer: int | None = None, *, record_stats: bool = True) -> None:
-        """Wait for the Lookahead reads of ``target_layer`` (all layers if ``None``); their experts stay in RAM."""
-        if target_layer is None:
-            for layer in list(self._pending_prefetches):
-                self._land_prefetch(layer, record_stats=record_stats)
-            return
-        pending = self._pending_prefetches.pop(target_layer, None)
-        if pending is None:
-            return
-        self._await_reads(pending.group, pending.started, pending.total_bytes, record_stats=record_stats)
-        pending.landed = True
-        for key, slot in pending.slots.items():
-            if self._ram.owner[slot] == key:
-                self._prefetched.add(key)
+        """Wait for the Lookahead reads in flight into ``target_layer`` (every layer if ``None``)."""
+        for key in [key for key in self._lookahead if target_layer is None or key[0] == target_layer]:
+            self._land(key, record_stats=record_stats)
         self._release_holds()
 
-    def schedule_prefetch(self, layer_idx: int, predicted_expert_ids: torch.Tensor) -> None:
-        """Predictively submit non-blocking NVMe reads, into RAM slots, for the experts layer ``layer_idx`` may need."""
+    def schedule_prefetch(self, layer_idx: int, predicted_expert_ids: Sequence[int] | torch.Tensor) -> None:
+        """Read the top ``prefetch_k`` of the experts predicted for ``layer_idx`` that are not cached, into RAM slots.
+
+        Each expert is its own read group, so a layer waits only for the guesses it uses. A guess nothing uses lands
+        in the background and stays as an ordinary RAM entry (its score is still zero, so it goes first). Reads only
+        take RAM slots beyond one route's worth, which the demand reads of a layer need, and beyond the reads still in
+        flight.
+        """
         if not self.prefetch:
             return
         self._release_holds()
-        self._land_prefetch(layer_idx)
-
-        # Reads in flight hold their slots, so leave a route's worth of RAM slots for the demand reads of a layer.
-        room = (
-            self.ram_slots
-            - self.config.num_experts_per_tok
-            - sum(len(p.slots) for p in self._pending_prefetches.values())
-        )
-        room = min(room, self.staging_slots)
-        slots: dict[ExpertKey, int] = {}
-        for eid in dict.fromkeys(int(e) for e in predicted_expert_ids.tolist()):
+        room = self.ram_slots - self.config.num_experts_per_tok - len(self._lookahead)
+        ranked = predicted_expert_ids.tolist() if torch.is_tensor(predicted_expert_ids) else predicted_expert_ids
+        for eid in list(dict.fromkeys(int(e) for e in ranked))[: self.prefetch_k]:
             key = (layer_idx, eid)
             if key in self._vram.slot_of or key in self._ram.slot_of:
                 continue
-            if len(slots) >= room:
+            if room <= 0:
                 break
             slot = self._ram_take(key)
             if slot is None:
                 break
-            slots[key] = slot
-        if not slots:
-            return
-
-        started = time.perf_counter()
-        group, total_bytes = self._submit_into({key: self.ram_tier[slot] for key, slot in slots.items()})
-        self.prefetch_issued += len(slots)
-        pending = _PendingPrefetch(group=group, slots=slots, started=started, total_bytes=total_bytes)
-        for slot in slots.values():
-            self._hold(slot, pending.has_landed)
-        self._pending_prefetches[layer_idx] = pending
+            started = time.perf_counter()
+            group, nbytes = self._submit_into({key: self.ram_tier[slot]})
+            entry = _Lookahead(slot, group, started, nbytes)
+            self._lookahead[key] = entry
+            self._prefetched.add(key)
+            self._hold(slot, entry.has_landed)
+            self.prefetch_issued += 1
+            room -= 1
 
     def _count_ram_use(self, key: ExpertKey) -> None:
         if key in self._prefetched:  # it was read from the SSD for this use, ahead of time
@@ -587,23 +592,30 @@ class ResidencyManager:
 
     # -- decoding ---------------------------------------------------------------------------------------------------
 
-    def resolve_decode(self, layer_idx: int, expert_ids: Sequence[int]) -> list[int]:
+    def resolve_decode(
+        self, layer_idx: int, expert_ids: Sequence[int], predicted_next: Sequence[int] | torch.Tensor | None = None
+    ) -> list[int]:
         """Choose a VRAM bank slot for each expert one decode token routes to in ``layer_idx``.
 
         VRAM hits keep their slot. Every other expert is copied into a Spare slot, from the RAM tier or from an SSD
         read that blocks here, and runs from there. Nothing is evicted yet: :meth:`admit_decode` applies the
         admissions once the graph that reads these slots has been replayed.
+
+        This layer's own SSD reads are submitted first. Only then does ``predicted_next`` (layer ``layer_idx + 1``'s
+        experts, best guess first) start its **Lookahead prefetch**, so a guess can neither queue ahead of a demand
+        read nor take a RAM entry this layer is about to use (those are held from the moment they are chosen).
         """
         if layer_idx == 0:
             self._advance_clock()
         self.admit_decode()
         self._release_holds()
-        self._land_prefetch(layer_idx)
 
         slots: list[int] = []
         placed: dict[ExpertKey, int] = {}
-        copies: list[tuple[int, int]] = []  # (Spare slot, RAM slot)
+        ready: list[tuple[int, int]] = []  # (Spare slot, RAM slot) of RAM entries that have landed
+        landing: list[tuple[int, int, ExpertKey]] = []  # (Spare slot, RAM slot, expert) still being read by Lookahead
         reads: dict[ExpertKey, int] = {}
+        order: list[tuple[int, int]] = []  # (Spare slot, RAM slot) of the demand reads
         for eid in expert_ids:
             key = (layer_idx, eid)
             score = self._touch(key)
@@ -621,6 +633,10 @@ class ResidencyManager:
                 ram_slot = self._ram.slot_of[key]
                 self._count_ram_use(key)
                 self._pin(ram_slot)
+                if key in self._lookahead:
+                    landing.append((spare, ram_slot, key))
+                else:
+                    ready.append((spare, ram_slot))
             else:
                 self.nvme_misses += 1
                 taken = self._ram_take(key, may_wait=True)
@@ -629,17 +645,32 @@ class ResidencyManager:
                 ram_slot = taken
                 reads[key] = ram_slot
                 self._pin(ram_slot)
+                order.append((spare, ram_slot))
             placed[key] = spare
-            copies.append((spare, ram_slot))
             self._misses.append((key, spare, ram_slot))
             slots.append(spare)
 
+        demand: tuple[int, float, int] | None = None
         if reads:
             started = time.perf_counter()
             group, total_bytes = self._submit_into({key: self.ram_tier[slot] for key, slot in reads.items()})
-            self._await_reads(group, started, total_bytes)
-        for spare, ram_slot in copies:
+            demand = (group, started, total_bytes)
+        if predicted_next is not None:
+            self.schedule_prefetch(layer_idx + 1, predicted_next)
+
+        def copy(spare: int, ram_slot: int) -> None:
             self.vram_bank[spare].copy_(self.ram_tier[ram_slot], non_blocking=self._is_cuda)
+
+        for spare, ram_slot in ready:
+            copy(spare, ram_slot)
+        for spare, ram_slot, key in landing:  # a right guess: wait for it alone, not for the wrong ones beside it
+            if key in self._lookahead:  # unless it landed meanwhile and was collected
+                self._land(key)
+            copy(spare, ram_slot)
+        if demand is not None:
+            self._await_reads(*demand)
+            for spare, ram_slot in order:
+                copy(spare, ram_slot)
         self._seal_pins()
         return slots
 

@@ -244,7 +244,7 @@ def test_prefetch_reads_in_flight_never_land_in_a_slot_that_is_reused(tmp_path: 
 
         def checked_take(key: tuple[int, int], *, may_wait: bool = False) -> int | None:
             slot = take(key, may_wait=may_wait)
-            in_flight = {s for p in mgr._pending_prefetches.values() for s in p.slots.values()}
+            in_flight = {entry.slot for entry in mgr._lookahead.values()}
             assert slot not in in_flight, "a RAM slot was handed out while an SSD read still targets it"
             return slot
 
@@ -256,6 +256,6 @@ def test_prefetch_reads_in_flight_never_land_in_a_slot_that_is_reused(tmp_path: 
             idx = torch.tensor([ids], device=device)
             out = execute_decode(mgr, layer, x, idx, w, QuantType.Q4_1 if layer == 0 else QuantType.Q4_0)
             torch.testing.assert_close(out, ref_moe(x, ref[layer], idx, w).to(x.dtype), rtol=0, atol=TOL)
-            assert mgr._pending_prefetches.keys() <= {nxt}
+            assert {key[0] for key in mgr._lookahead} <= {nxt}
         assert mgr.prefetch_issued > 0
         mgr.close()

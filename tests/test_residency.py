@@ -731,18 +731,18 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
 
         monkeypatch.setattr(reader, "submit", spy_submit)
 
-        # Schedule lookahead for layer 1 experts [2, 4]: one submission of three matrices per expert
+        # Schedule lookahead for layer 1 experts [2, 4]: one read group of three matrices per expert
         pred_ids = torch.tensor([2, 4], dtype=torch.long)
         mgr.schedule_prefetch(1, pred_ids)
         assert mgr.prefetch_issued == 2
-        assert submit_sizes == [6]
+        assert submit_sizes == [3, 3]
 
         # Executing layer 1 for [2, 4] consumes prefetched slots with no further reads!
         x = torch.randn((1, cfg.hidden_size), dtype=torch.bfloat16)
         w = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
         actual_ids = torch.tensor([[2, 4]], dtype=torch.long)
         out = execute_decode(mgr, 1, x, actual_ids, w, QuantType.Q4_0)
-        assert submit_sizes == [6]
+        assert submit_sizes == [3, 3]
         assert mgr.prefetch_hits == 2
         assert mgr.nvme_misses == 2
         exp = ref_moe(x, ref_experts[1], actual_ids, w).to(x.dtype)
