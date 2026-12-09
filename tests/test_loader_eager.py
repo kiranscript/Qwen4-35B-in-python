@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import cast
 
@@ -112,6 +113,7 @@ def test_parse_gguf_header_zero_mmap_matches_gguf_reader_and_grows_prefix(
 def test_pinned_manifest_verification_and_hf_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("QWEN4_SSD_CACHE_DIR", str(tmp_path / "ssd_cache"))
     from qwen4_ssd.loader import PINNED_Q4_0_GGUF, PinnedGGUFManifest, resolve_gguf_path
 
     assert PINNED_Q4_0_GGUF.repo_id == "bartowski/Qwen4-35B-A3B-GGUF"
@@ -179,7 +181,10 @@ def test_pinned_manifest_verification_and_hf_download(
         resolve_gguf_path(None, manifest=custom_manifest, revision="wrong-rev")
 
     # Corrupt digest after download fails verification cleanly
+    # (a real corruption changes the modification time; set it explicitly so a coarse filesystem clock can't hide it)
+    verified_mtime_ns = downloaded_file.stat().st_mtime_ns
     downloaded_file.write_bytes(b"X" + sample_bytes[1:])
+    os.utime(downloaded_file, ns=(verified_mtime_ns, verified_mtime_ns + 1_000_000_000))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         resolve_gguf_path(None, manifest=custom_manifest)
 

@@ -30,8 +30,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from .loader import PINNED_Q4_0_GGUF, resolve_gguf_path
-from .residency import cgroup_memory_max_bytes
+from qwen4_ssd.loader import PINNED_Q4_0_GGUF, resolve_gguf_path
+from qwen4_ssd.residency import cgroup_memory_max_bytes
 
 
 def _with_reference(load: Any, use_triton: bool, *args: Any, **kwargs: Any) -> Any:
@@ -51,8 +51,8 @@ def _with_reference(load: Any, use_triton: bool, *args: Any, **kwargs: Any) -> A
 
 
 if TYPE_CHECKING:
-    from .engine import Engine, EngineStats
-    from .state import Qwen4State
+    from qwen4_ssd.engine import Engine, EngineStats
+    from qwen4_ssd.state import Qwen4State
 
 DEFAULT_LLAMA_CPP_DIR = Path("~/opt/llama.cpp")
 MEMORY_ENVELOPE_VRAM_BYTES = 4 * 1024**3
@@ -1744,7 +1744,7 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
     power_text = "BATTERY (timings understate speed)" if False in power else "mains" if True in power else "unknown"
 
     lines = [
-        f"qwen4-ssd benchmark ({report.get('model', {}).get('path', 'unknown')})",
+        f"qwen4-ssd bench report ({report.get('model', {}).get('path', 'unknown')})",
         f"Host memory cap (cgroup memory.max, all engines): {cap_text}",
         f"Power: {power_text}",
         "",
@@ -1945,7 +1945,7 @@ def _build_tier3_sequences(
 
 
 def _snapshot_state_cpu(state: Qwen4State) -> dict[str, Any]:
-    from .state import DeltaNetState
+    from qwen4_ssd.state import DeltaNetState
 
     layer_snaps: list[dict[str, Any]] = []
     for layer_state in state.layer_states:
@@ -1984,7 +1984,7 @@ def _snapshot_state_cpu(state: Qwen4State) -> dict[str, Any]:
 
 
 def _restore_state_from_cpu(state: Qwen4State, snapshot: Mapping[str, Any]) -> None:
-    from .state import DeltaNetState
+    from qwen4_ssd.state import DeltaNetState
 
     state.seq_len = int(snapshot["seq_len"])
     state.position.fill_(state.seq_len)
@@ -2008,7 +2008,7 @@ def _restore_state_from_cpu(state: Qwen4State, snapshot: Mapping[str, Any]) -> N
 
 
 def _reset_sequence_preserving_cache(engine: Engine, snapshot: Mapping[str, Any]) -> None:
-    from .engine import EngineStats
+    from qwen4_ssd.engine import EngineStats
 
     _restore_state_from_cpu(engine.state, snapshot)
     if engine.residency is not None:
@@ -2128,7 +2128,7 @@ def _run_tier2_eval_pass(
     import torch
     import torch.nn.functional as F
 
-    from .model import MoEBlock, _linear_dtype
+    from qwen4_ssd.model import MoEBlock, _linear_dtype
 
     model = engine.model
     disagreements: list[dict[str, Any]] = []
@@ -2254,8 +2254,8 @@ def _run_tier2_eval_pass(
 def _worker_tier2(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -2581,8 +2581,8 @@ def _attach_layer_trace_hooks(
 def _worker_tier2_diag(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
     ref_raw = Path(args.ref_logits).read_bytes()
@@ -2899,9 +2899,9 @@ def _run_tier3_sequence(
 def _worker_tier3_ref(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
-    from .model import MoEBlock
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
+    from qwen4_ssd.model import MoEBlock
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
@@ -2995,9 +2995,9 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
 
-    from .engine import Engine
-    from .loader import load_gguf
-    from .model import MoEBlock, _linear_dtype
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
+    from qwen4_ssd.model import MoEBlock, _linear_dtype
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     meta = json.loads(Path(args.ref_meta).read_text(encoding="utf-8"))
@@ -3230,8 +3230,8 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
 def _worker_bench_qwen4(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
@@ -3367,7 +3367,7 @@ def _run_python_worker(
     env["PYTHONPATH"] = repo_root if not existing_pp else f"{repo_root}{os.pathsep}{existing_pp}"
     if verified_receipt is not None:
         env["QWEN4_BENCH_VERIFIED_NONCE"] = verified_receipt[1]
-    cmd = [sys.executable, "-m", "qwen4_ssd.benchmark", *worker_args]
+    cmd = [sys.executable, "-m", "bench.benchmark", *worker_args]
     return subprocess.run(cmd, env=env, capture_output=capture_output, text=True, check=False)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import struct
@@ -95,6 +96,48 @@ def compute_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+_VERIFIED_CACHE_FILENAME = "verified_gguf_hashes.json"
+_VERIFIED_CACHE_MAX_ENTRIES = 64
+
+
+def _verified_cache_path() -> Path:
+    root = os.environ.get("QWEN4_SSD_CACHE_DIR") or (Path.home() / ".cache" / "qwen4_ssd")
+    return Path(root).expanduser() / _VERIFIED_CACHE_FILENAME
+
+
+def _stat_key(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _read_verified_cache() -> dict[str, str]:
+    try:
+        raw = json.loads(_verified_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _record_verified_digest(st: os.stat_result, digest: str) -> None:
+    """Remember a digest that was just verified against the file's device, inode, size and mtime."""
+    entries = _read_verified_cache()
+    key = _stat_key(st)
+    entries.pop(key, None)
+    entries[key] = digest.lower()
+    while len(entries) > _VERIFIED_CACHE_MAX_ENTRIES:
+        entries.pop(next(iter(entries)))
+    cache_path = _verified_cache_path()
+    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(json.dumps(entries), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        # A cache that cannot be written only costs a re-hash next time.
+        tmp_path.unlink(missing_ok=True)
+
+
 def _matching_verified_stat_token(
     path: Path,
     *,
@@ -106,6 +149,31 @@ def _matching_verified_stat_token(
         return False
     st = path.stat()
     return verified_stat_token == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, expected_digest.lower())
+
+
+def _actual_sha256(
+    path: Path,
+    *,
+    expected_digest: str,
+    verified_stat_token: tuple[int, int, int, int, str] | None,
+) -> str:
+    """Return the file's SHA-256, skipping the hash pass when this exact file was already verified.
+
+    The skip is keyed by device, inode, size and mtime; any change to those re-hashes in full.
+    A digest is only ever recorded after a full hash matched what was expected.
+    """
+    expected = expected_digest.lower()
+    if _matching_verified_stat_token(
+        path, verify=True, expected_digest=expected, verified_stat_token=verified_stat_token
+    ):
+        return expected
+    st = path.stat()
+    if _read_verified_cache().get(_stat_key(st)) == expected:
+        return expected
+    actual = compute_sha256(path)
+    if actual == expected and path.stat() == st:
+        _record_verified_digest(st, actual)
+    return actual
 
 
 def resolve_gguf_path(
@@ -168,15 +236,8 @@ def resolve_gguf_path(
                 f"expected {active_manifest.size_bytes} bytes, got {actual_size} bytes."
             )
         expected_manifest_sha = active_manifest.sha256.lower()
-        actual_sha = (
-            expected_manifest_sha
-            if _matching_verified_stat_token(
-                path,
-                verify=verify,
-                expected_digest=expected_manifest_sha,
-                verified_stat_token=_verified_stat_token,
-            )
-            else compute_sha256(path)
+        actual_sha = _actual_sha256(
+            path, expected_digest=expected_manifest_sha, verified_stat_token=_verified_stat_token
         )
         if actual_sha != expected_manifest_sha:
             raise ValueError(
@@ -195,16 +256,7 @@ def resolve_gguf_path(
         if not verify:
             raise ValueError("Cannot skip SHA-256 verification when expected_sha256 is provided.")
         expected_digest = expected_sha256.lower()
-        actual_sha = (
-            expected_digest
-            if _matching_verified_stat_token(
-                path,
-                verify=verify,
-                expected_digest=expected_digest,
-                verified_stat_token=_verified_stat_token,
-            )
-            else compute_sha256(path)
-        )
+        actual_sha = _actual_sha256(path, expected_digest=expected_digest, verified_stat_token=_verified_stat_token)
         if actual_sha != expected_digest:
             raise ValueError(
                 f"GGUF SHA-256 mismatch for {path.name}: expected {expected_sha256.lower()}, got {actual_sha}."
