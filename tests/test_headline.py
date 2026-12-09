@@ -191,3 +191,28 @@ def test_report_is_invalid_when_the_cap_was_not_in_force(tmp_path: Path) -> None
 
 def test_default_lock_is_the_shared_gpu_lock() -> None:
     assert GPU_LOCK_PATH == Path.home() / ".cache" / "qwen4_ssd" / "gpu.lock"
+
+
+def test_worker_never_asks_the_loader_to_skip_verification_of_a_pinned_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loader refuses ``verify=False`` for the Pinned GGUF's filename, so the worker must not pass it."""
+    import qwen4_ssd.loader as loader
+    import qwen4_ssd.tokenizer as tokenizer_mod
+    from bench.headline import measure_prompts
+
+    pinned = tmp_path / loader.PINNED_Q4_0_GGUF.filename
+    pinned.write_bytes(b"not a real gguf")
+    monkeypatch.setattr(loader, "resolve_gguf_path", lambda *args, **kwargs: pinned)
+    monkeypatch.setattr(tokenizer_mod, "load_tokenizer_from_gguf", lambda path: object())
+    seen: dict[str, Any] = {}
+
+    def spy_load_gguf(path: Path, **kwargs: Any) -> None:
+        seen.update(kwargs)
+        raise RuntimeError("stop after load_gguf")
+
+    monkeypatch.setattr(loader, "load_gguf", spy_load_gguf)
+    with pytest.raises(RuntimeError, match="stop after load_gguf"):
+        measure_prompts(pinned, prompts=[], n_tokens=1, max_context=64, device="cpu")
+
+    assert seen.get("verify") is not False
