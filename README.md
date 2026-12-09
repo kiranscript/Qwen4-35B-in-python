@@ -193,7 +193,7 @@ about an hour and covers everything except the llama.cpp setup with experts on t
 
 ```bash
 systemd-run --user --scope -q -p MemoryMax=3584M -p MemorySwapMax=0 \
-  uv run qwen4-ssd benchmark --ram-cache-mb 1024 --out-dir bench-out
+  uv run python -m bench --ram-cache-mb 1024 --out-dir bench-out
 ```
 
 ## Accuracy
@@ -236,12 +236,13 @@ qwen4-ssd downloads this file and verifies its checksum at every start, which ta
 
 ```bash
 uv run pytest
-uv run ruff check qwen4_ssd tests
-uv run mypy qwen4_ssd
+uv run ruff check qwen4_ssd bench tests
+uv run mypy qwen4_ssd bench
 ```
 
 The tests don't need the 32 GB model. The engine is about 6,700 lines of Python and Triton and 120 lines of C, not
-counting comments, tests or the benchmark tool.
+counting blank lines, comments, docstrings, tests or the benchmark tool (`bench/`).
+`uv run python -m bench.lines` prints the current count.
 
 ## License
 
