@@ -540,6 +540,13 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
     generate.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
     generate.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
+    generate.add_argument(
+        "--prefetch-k",
+        type=int,
+        default=None,
+        help="How many of the top predicted experts of the next layer Lookahead prefetch reads "
+        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 5).",
+    )
     generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
     generate.add_argument(
@@ -653,6 +660,7 @@ def _run_generate(
                 vram_cache_mb=args.vram_cache_mb,
                 ram_cache_mb=args.ram_cache_mb,
                 prefetch=not args.no_prefetch,
+                **({} if args.prefetch_k is None else {"prefetch_k": args.prefetch_k}),
             ) as engine,
         ):
             tok_source = model._block_readers[0].path if model._block_readers else args.model

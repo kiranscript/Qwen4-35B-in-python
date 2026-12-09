@@ -164,9 +164,9 @@ class DecodeGraphs:
             self._layer_done.record()
             res.admit_decode()
             self._layer_done.synchronize()
-            if self.lookahead and layer_idx + 1 < self.num_layers:
-                res.schedule_prefetch(layer_idx + 1, self.predicted_ids[layer_idx])
-            self._slot_rows[layer_idx] = res.resolve_decode(layer_idx, self.expert_ids[layer_idx].tolist())
+            # Layer L's own reads go out first, then the top-k guesses for layer L + 1 (the graph's prediction).
+            guess = self.predicted_ids[layer_idx] if self.lookahead and layer_idx + 1 < self.num_layers else None
+            self._slot_rows[layer_idx] = res.resolve_decode(layer_idx, self.expert_ids[layer_idx].tolist(), guess)
         self.graphs[self.num_layers].replay()
         res.admit_decode()
         torch.cuda.current_stream().synchronize()

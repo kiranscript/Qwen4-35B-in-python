@@ -24,3 +24,11 @@ How the simpler cache works (#23):
 - Scores are LFU with decay by token: each use adds an increment that doubles every half-life, so no ageing pass is needed. The half-life is `DEFAULT_DECAY_HALF_LIFE_TOKENS` (8), set per engine with `decay_half_life`.
 - Decoding copies each missed expert into one of `spare_slots` extra bank slots (default `DEFAULT_SPARE_SLOTS_PER_ROUTE` = 2 per routed expert of a token, 16 on the **Target checkpoint**) and runs it from there. An admitted expert keeps that slot, and the evicted resident's slot becomes a Spare slot, so admission copies nothing. The Spare slots come out of the VRAM budget when the bank is sized automatically; with an explicit `vram_cache_mb` they are added on top.
 - SSD reads land directly in RAM-tier slots, so the tier never has fewer slots than one route needs, whatever `ram_cache_mb` says. A RAM slot is held while a read or a GPU copy targets it, and generation counters make a newer hold outlive an older one (the prototype's NaN bug was a slot reused too early).
+
+## Amended (2026-12-09): Lookahead prefetch (#24)
+
+Lookahead prefetch reads the top `prefetch_k` (default `DEFAULT_PREFETCH_K` = 5, never more than a token's routes) of the experts that layer `L + 1`'s router predicts from layer `L`'s output, which the decode graph copies to the host.
+
+- Layer `L`'s own SSD reads are submitted first, then the missing guesses, so a guess never queues ahead of a demand read and cannot evict a RAM entry layer `L` is about to hit (those are held from the moment the layer chooses them).
+- Each guess is its own read group. A layer waits only for the guesses it uses; a wrong guess finishes in the background and stays as an ordinary RAM entry with a zero score, the first to be evicted.
+- Guesses only take RAM slots beyond the one route's worth that demand reads need, and beyond guesses still in flight.
