@@ -107,7 +107,7 @@ Matching outputs between this engine and the **Reference** (and between the fast
 _Avoid_: correctness, equivalence
 
 **Baseline**:
-Local `llama.cpp` running the exact same **Pinned GGUF** with default offload flags under the same **Memory envelope**, reported side-by-side with this engine (alongside `magnitude` when available).
+Local `llama.cpp` running the exact same **Pinned GGUF** with all **Routed experts** kept on the CPU (the lightest setting that loads under the **Memory envelope**, since bare defaults run out of GPU memory), reported side-by-side with this engine (alongside `magnitude` when available).
 _Avoid_: competitor, reference
 
 **Headline benchmark**:
