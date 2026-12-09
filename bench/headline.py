@@ -74,8 +74,12 @@ def measure_prompts(
     device: str | None = None,
     verify: bool = True,
     sha256: str | None = None,
+    decay_half_life: float | None = None,
+    prefetch_k: int | None = None,
 ) -> dict[str, Any]:
     """Run each prompt greedily for ``n_tokens`` tokens from a cold expert cache and return the measurements.
+
+    ``decay_half_life`` and ``prefetch_k`` are the cache settings the sweep tunes; ``None`` keeps the Engine's defaults.
 
     The first token comes from the prefill logits; the other ``n_tokens - 1`` come from timed decode
     steps, so ``tok_s`` is decode steps per second. Stop tokens do not end a run early.
@@ -96,6 +100,11 @@ def measure_prompts(
             torch.cuda.synchronize(resolved_device)
 
     tokenizer = load_tokenizer_from_gguf(path)
+    cache_settings: dict[str, Any] = {}
+    if decay_half_life is not None:
+        cache_settings["decay_half_life"] = decay_half_life
+    if prefetch_k is not None:
+        cache_settings["prefetch_k"] = prefetch_k
     results: list[dict[str, Any]] = []
     with (
         load_gguf(
@@ -107,8 +116,10 @@ def measure_prompts(
             verify=verify,  # a cached hash makes this free after resolve_gguf_path; the Pinned GGUF can't skip it
             expected_sha256=sha256,
         ) as loaded,
-        Engine(loaded, max_seq_len=max_context, kv_dtype=torch.float32) as engine,
+        Engine(loaded, max_seq_len=max_context, kv_dtype=torch.float32, **cache_settings) as engine,
     ):
+        assert engine.residency is not None
+        resolved = {"decay_half_life": engine.residency.decay_half_life, "prefetch_k": engine.residency.prefetch_k}
         for prompt in prompts:
             ids = encode_prompt(tokenizer, prompt)
             if len(ids) + n_tokens > max_context:
@@ -136,6 +147,7 @@ def measure_prompts(
         "max_context": max_context,
         "n_tokens": n_tokens,
         "cap_bytes": cgroup_memory_max_bytes(),
+        **resolved,
         "prompts": results,
     }
 
@@ -207,6 +219,8 @@ def build_report(
         "device": worker["device"],
         "n_tokens": worker["n_tokens"],
         "max_context": worker["max_context"],
+        "decay_half_life": worker.get("decay_half_life"),  # absent from the llama.cpp Baseline's worker
+        "prefetch_k": worker.get("prefetch_k"),
         "mean_tok_s": sum(p["tok_s"] for p in prompts) / len(prompts),
         "peak_vram_bytes": max(p["peak_vram_bytes"] for p in prompts),
         "peak_rss_bytes": max(p["peak_rss_bytes"] for p in prompts),
@@ -253,6 +267,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default=None, help="Compute device (default: cuda if available).")
     parser.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for an unpinned local GGUF.")
     parser.add_argument("--sha256", default=None, help="Expected SHA-256 of a local GGUF.")
+    parser.add_argument(
+        "--decay-half-life", type=float, default=None, help="Cache score half-life in tokens (default: the Engine's)."
+    )
+    parser.add_argument(
+        "--prefetch-k", type=int, default=None, help="Lookahead prefetch width (default: the Engine's)."
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--result-json", type=Path, default=None, help=argparse.SUPPRESS)
     return parser
@@ -267,6 +287,8 @@ def _worker_main(args: argparse.Namespace) -> int:
         device=args.device,
         verify=not args.no_verify,
         sha256=args.sha256,
+        decay_half_life=args.decay_half_life,
+        prefetch_k=args.prefetch_k,
     )
     args.result_json.write_text(json.dumps(result), encoding="utf-8")
     return 0
@@ -291,6 +313,10 @@ def _worker_argv(args: argparse.Namespace, result_json: Path) -> list[str]:
         argv.append("--no-verify")
     if args.sha256 is not None:
         argv += ["--sha256", args.sha256]
+    if args.decay_half_life is not None:
+        argv += ["--decay-half-life", str(args.decay_half_life)]
+    if args.prefetch_k is not None:
+        argv += ["--prefetch-k", str(args.prefetch_k)]
     return argv
 
 

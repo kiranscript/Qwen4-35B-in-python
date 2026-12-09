@@ -121,8 +121,9 @@ GPU memory with `--max-context 8192`:
 
 A shorter context leaves more room for experts: 530 fit with `--max-context 4608`.
 
-The RAM cache uses at most a quarter of your RAM, of 6 GiB or of any cgroup limit, whichever is smallest. On the
-reference machine it held 634 experts (1.1 GiB).
+Without a cgroup memory limit the RAM cache uses at most a quarter of your RAM or of 6 GiB, whichever is smaller. Under
+a cgroup limit of 6 GiB or less (the Headline benchmark's 4.25 GiB cap) it fills the limit minus a 2.05 GiB reserve for
+the rest of the process, about 2.2 GiB under 4.25 GiB.
 
 </details>
 

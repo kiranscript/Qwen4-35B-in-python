@@ -32,3 +32,7 @@ Lookahead prefetch reads the top `prefetch_k` (default `DEFAULT_PREFETCH_K` = 5,
 - Layer `L`'s own SSD reads are submitted first, then the missing guesses, so a guess never queues ahead of a demand read and cannot evict a RAM entry layer `L` is about to hit (those are held from the moment the layer chooses them).
 - Each guess is its own read group. A layer waits only for the guesses it uses; a wrong guess finishes in the background and stays as an ordinary RAM entry with a zero score, the first to be evicted.
 - Guesses only take RAM slots beyond the one route's worth that demand reads need, and beyond guesses still in flight.
+
+## Amended by #25 (2026-12-09)
+
+With a cgroup memory limit of 6 GiB or less, the automatic **RAM tier** fills the limit minus `DEFAULT_RAM_RESERVE_BYTES` (2.05 GiB, which covers the 1.7 GiB the process uses before any cache plus growth) and the landing slots, about 2.2 GiB under the Headline benchmark's 4.25 GiB cap. The quarter-of-memory cap now applies only when no such limit exists.

@@ -83,7 +83,7 @@ def test_residency_pool_sizing_layout_and_explicit_caps(tmp_path: Path, monkeypa
     from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, DEFAULT_VRAM_RESERVE_BYTES, ResidencyManager
 
     assert DEFAULT_VRAM_RESERVE_BYTES == 350 * 1024 * 1024
-    assert DEFAULT_RAM_RESERVE_BYTES == int(1.2 * 1024**3)
+    assert DEFAULT_RAM_RESERVE_BYTES == int(2.05 * 1024**3)
 
     cfg = _make_tiny_residency_config(num_layers=4, num_experts=4, top_k=2)
     offsets, total_bytes = _make_dummy_offsets(cfg, mixed_q4_1=True)
@@ -863,6 +863,7 @@ def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_overri
         mem_avail_huge = DEFAULT_RAM_RESERVE_BYTES + bounce_bytes + 12 * slot_bytes
         monkeypatch.setattr(residency_mod, "available_host_ram_bytes", lambda *a, **kw: mem_avail_huge)
         monkeypatch.setattr(residency_mod, "total_host_ram_bytes", lambda *a, **kw: mem_total_for_3_slots)
+        monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: None)
 
         mgr_auto = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0)
         assert mgr_auto.ram_slots == 3
@@ -1016,12 +1017,39 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
         mgr.close()
 
 
+def test_default_ram_tier_fills_the_cgroup_cap_minus_the_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import qwen4_ssd.residency as residency_mod
+    from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager
+
+    cfg = _make_tiny_residency_config(num_layers=2, num_experts=16, top_k=2)
+    offsets, total_bytes = _make_dummy_offsets(cfg)
+    exp_path = tmp_path / "cgroup_cap.bin"
+    exp_path.write_bytes(b"\x00" * (total_bytes + 4096))
+    gib = 1024**3
+    monkeypatch.setattr(residency_mod, "available_host_ram_bytes", lambda *a, **kw: 64 * gib)
+    monkeypatch.setattr(residency_mod, "total_host_ram_bytes", lambda *a, **kw: 64 * gib)
+
+    with open_block_reader(exp_path) as reader:
+        probe = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=0)
+        slot_bytes = probe.layout.slot_bytes
+        landing = probe.staging_slots * slot_bytes
+        cap = DEFAULT_RAM_RESERVE_BYTES + landing + 9 * slot_bytes + slot_bytes // 2
+        monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: cap)
+        assert ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0).ram_slots == 9
+
+        monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: None)  # no cap: 1/4 of 6 GiB
+        assert ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0).ram_slots == 32  # all experts
+
+
 @pytest.mark.parametrize(
     ("host_gib", "cgroup_max", "expected_budget_bytes"),
     [
-        (64, None, 6 * 1024**3 // 4),  # a big host still sizes the RAM tier for the 6 GiB envelope
-        (64, 3 * 1024**3, 3 * 1024**3 // 4),  # a tighter cgroup limit wins
+        (64, None, 6 * 1024**3 // 4),  # a big host with no cgroup still sizes the RAM tier for the 6 GiB envelope
         (4, None, 4 * 1024**3 // 4),  # a small host uses its own size
+        (64, 3 * 1024**3, 3 * 1024**3),  # a cgroup cap inside the envelope is filled, minus the overhead (0 here)
+        (64, 64 * 1024**3, 6 * 1024**3 // 4),  # a cgroup cap beyond the envelope is no cap at all
     ],
 )
 def test_default_ram_tier_is_sized_inside_the_memory_envelope_and_cgroup_limit(
@@ -1036,6 +1064,20 @@ def test_default_ram_tier_is_sized_inside_the_memory_envelope_and_cgroup_limit(
         overhead_bytes=0,
     )
     assert budget == expected_budget_bytes
+
+
+def test_headline_cap_gives_a_ram_tier_of_about_2_2_gib_with_no_flags() -> None:
+    from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, default_ram_tier_budget_bytes
+
+    gib = 1024**3
+    landing = 40 * 1024**2  # the real model's 16 landing slots are a few tens of MiB
+    budget = default_ram_tier_budget_bytes(
+        available_bytes=5 * gib,
+        total_bytes=6 * gib,
+        cgroup_max_bytes=4352 * 1024**2,  # the Headline benchmark's 4.25 GiB cap
+        overhead_bytes=DEFAULT_RAM_RESERVE_BYTES + landing,
+    )
+    assert budget / gib == pytest.approx(2.2, abs=0.1)
 
 
 def test_default_ram_tier_leaves_the_reserve_free() -> None:
