@@ -51,6 +51,16 @@ def _with_reference(load: Any, use_triton: bool, *args: Any, **kwargs: Any) -> A
     return eager(model)
 
 
+def _decode_eagerly(model: Any) -> None:
+    """Make engines on ``model`` decode through the eager path instead of replaying CUDA graphs (tests/ only)."""
+    try:
+        from tests.eager_reference import install_decode_oracle
+    except ImportError as exc:  # pragma: no cover - only outside a repo checkout
+        raise RuntimeError("Eager decoding lives in tests/; run from a repo checkout.") from exc
+    install_decode_oracle()
+    model._eager_reference = True
+
+
 if TYPE_CHECKING:
     from qwen4_ssd.engine import Engine, EngineStats
     from qwen4_ssd.state import Qwen4State
@@ -3038,6 +3048,7 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     ):
         orig_forwards: list[tuple[MoEBlock, Any]] = []
         if ref_topk is not None:
+            _decode_eagerly(model)  # a recorded graph cannot take forced expert choices
             if ref_topk.shape[1] != model.config.num_hidden_layers:
                 raise RuntimeError(
                     f"Tier 3 ref_topk layers mismatch: expected {model.config.num_hidden_layers}, "
@@ -3125,44 +3136,47 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
 
                 cast(Any, mlp).forward = _replay_fwd
 
-        orig_exec_dec = None
+        patched_methods: list[tuple[str, Any]] = []
         res_mgr = engine.residency
         if corrupt_slot and res_mgr is not None:
-            orig_exec_dec = res_mgr.execute_decode
             did_corrupt = [False]
 
-            def _corrupting_exec_dec(
-                layer_idx: int,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-                down_quant_type: Any,
-            ) -> torch.Tensor:
+            def _corrupt_one_hit(layer_idx: int, expert_ids: Sequence[int]) -> None:
                 nonlocal corrupted_slot_info
-                assert orig_exec_dec is not None and res_mgr is not None
-                if not did_corrupt[0]:
-                    for eid in top_k_index[0].tolist():
-                        slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
-                        if slot_id is not None:
-                            # Flip quantized payload nibbles in an active slot (keeps FP16 scales finite).
-                            res_mgr.vram_bank[slot_id, 2:18] ^= 0x55
-                            res_mgr.vram_bank[slot_id, 20:36] ^= 0x55
-                            did_corrupt[0] = True
-                            corrupted_slot_info = {
-                                "layer_idx": int(layer_idx),
-                                "expert_id": int(eid),
-                                "vram_slot_id": int(slot_id),
-                            }
-                            break
-                return orig_exec_dec(
-                    layer_idx,
-                    hidden_states,
-                    top_k_index,
-                    top_k_weights,
-                    down_quant_type,
-                )
+                assert res_mgr is not None
+                for eid in expert_ids:
+                    slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
+                    if slot_id is not None:
+                        # Flip quantized payload nibbles in an active slot (keeps FP16 scales finite).
+                        res_mgr.vram_bank[slot_id, 2:18] ^= 0x55
+                        res_mgr.vram_bank[slot_id, 20:36] ^= 0x55
+                        did_corrupt[0] = True
+                        corrupted_slot_info = {
+                            "layer_idx": int(layer_idx),
+                            "expert_id": int(eid),
+                            "vram_slot_id": int(slot_id),
+                        }
+                        return
 
-            cast(Any, res_mgr).execute_decode = _corrupting_exec_dec
+            orig_resolve = res_mgr.resolve_decode
+            orig_prefill = res_mgr.execute_prefill
+
+            # Decoding picks slots in resolve_decode (graphs), or runs a one-token execute_prefill (the eager oracle).
+            def _corrupting_resolve(layer_idx: int, expert_ids: Sequence[int]) -> list[int]:
+                if not did_corrupt[0]:
+                    _corrupt_one_hit(layer_idx, expert_ids)
+                return orig_resolve(layer_idx, expert_ids)
+
+            def _corrupting_prefill(
+                layer_idx: int, hidden_states: torch.Tensor, top_k_index: torch.Tensor, *rest: Any
+            ) -> Any:
+                if not did_corrupt[0] and hidden_states.shape[0] == 1:
+                    _corrupt_one_hit(layer_idx, top_k_index[0].tolist())
+                return orig_prefill(layer_idx, hidden_states, top_k_index, *rest)
+
+            patched_methods = [("resolve_decode", orig_resolve), ("execute_prefill", orig_prefill)]
+            cast(Any, res_mgr).resolve_decode = _corrupting_resolve
+            cast(Any, res_mgr).execute_prefill = _corrupting_prefill
 
         try:
             d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
@@ -3175,8 +3189,8 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
         finally:
             for mlp, orig_fwd in orig_forwards:
                 cast(Any, mlp).forward = orig_fwd
-            if res_mgr is not None and orig_exec_dec is not None:
-                cast(Any, res_mgr).execute_decode = orig_exec_dec
+            for name, original in patched_methods:
+                setattr(res_mgr, name, original)
 
         if corrupt_slot and corrupted_slot_info is None:
             raise RuntimeError("Negative control --corrupt-cached-slot never observed an active VRAM cache hit.")
