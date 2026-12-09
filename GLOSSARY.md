@@ -69,8 +69,12 @@ The bounded pinned host-memory pool holding warm **Routed experts** evicted from
 _Avoid_: CPU cache, host offload
 
 **Expert slot**:
-A fixed-size allocation inside the **VRAM bank** or **RAM tier** storing one complete `(layer, expert_id)` **Routed expert** triplet.
+A fixed-size allocation inside the **VRAM bank** or **RAM tier** storing one complete `(layer, expert_id)` **Routed expert** triplet in the **Pinned GGUF**'s own layout: three page-aligned regions (gate, up, down), so `O_DIRECT` reads land in it with no copy.
 _Avoid_: cache entry, buffer slot, weight block
+
+**Head offset**:
+A layer's `offset % 4096` for its **Routed expert** matrices: the same for every expert in the layer and for gate, up and down. Each **Expert slot** region is read from the page where its matrix starts, so the matrix sits at the head offset inside its region, and the expert kernels take it as an argument.
+_Avoid_: padding, alignment shift
 
 **Spare slot**:
 One of a small number of **VRAM bank** **Expert slots** kept free during decoding, so a cold **Routed expert** can run without evicting a hot one. It joins the bank only if it scores higher than the weakest resident expert.
@@ -103,7 +107,7 @@ Matching outputs between this engine and the **Reference** (and between the fast
 _Avoid_: correctness, equivalence
 
 **Baseline**:
-Local `llama.cpp` running the exact same **Pinned GGUF** with default offload flags under the same **Memory envelope**, reported side-by-side with this engine (alongside `magnitude` when available).
+Local `llama.cpp` running the exact same **Pinned GGUF** with all **Routed experts** kept on the CPU (the lightest setting that loads under the **Memory envelope**, since bare defaults run out of GPU memory), reported side-by-side with this engine (alongside `magnitude` when available).
 _Avoid_: competitor, reference
 
 **Headline benchmark**:

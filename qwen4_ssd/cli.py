@@ -122,7 +122,7 @@ def _benchmark_backend(
     }
 
 
-# Measured with ``qwen4-ssd benchmark`` on an RTX 3050 Laptop (4 GB): experts read per token and per
+# Measured with ``python -m bench`` on an RTX 3050 Laptop (4 GB): experts read per token and per
 # 512-token prompt, and the time per token and per prompt that is not spent waiting for the SSD.
 _WARM_HIT_RATE = 0.80
 _PP512_EXPERT_READS = 4_700
@@ -186,30 +186,25 @@ def run_bench_ssd(
     try:
         with tempfile.NamedTemporaryFile(dir=target_dir, prefix="qwen4_ssd_probe_", suffix=".bin") as probe:
             file_bytes = _fill_probe_file(probe.file, size_mb, seed)
-            for prefer_ring in (True, False):
-                with open_block_reader(probe.name, use_io_uring=prefer_ring) as reader:
-                    backends[reader.backend_name] = _benchmark_backend(
-                        reader, file_bytes=file_bytes, duration_s=duration_s, seed=seed + 1
-                    )
-                    if reader.backend_name == "pread":
-                        break
+            with open_block_reader(probe.name) as reader:
+                backends["io_uring"] = _benchmark_backend(
+                    reader, file_bytes=file_bytes, duration_s=duration_s, seed=seed + 1
+                )
     finally:
         if main_thread:
             signal.signal(signal.SIGTERM, old_sigterm)
 
-    pred_backend = "io_uring" if "io_uring" in backends else "pread"
-    pred_metrics = backends[pred_backend]
+    pred_metrics = backends["io_uring"]
     prediction = predict_qwen4_q4_0_tok_s(
         float(pred_metrics["expert_3x576k"]["gb_s"]),
         float(pred_metrics["ple_16x4k"]["mean_ms"]),
     )
-    prediction["backend"] = pred_backend
+    prediction["backend"] = "io_uring"
 
     return {
         "probe_dir": str(target_dir),
         "size_mb": size_mb,
         "duration_s": duration_s,
-        "io_uring_available": "io_uring" in backends,
         "backends": backends,
         "predicted_qwen4_35b_q4_0": prediction,
     }
@@ -219,16 +214,13 @@ def _format_bench_table(report: dict[str, Any]) -> str:
     lines = [
         (
             f"SSD probe ({report['probe_dir']}, {report['size_mb']} MiB, "
-            f"{report['duration_s']:.2f}s/phase, O_DIRECT QD<=8)"
+            f"{report['duration_s']:.2f}s/phase, O_DIRECT io_uring)"
         ),
         f"{'Backend':<10} {'Workload':<22} {'GB/s':>8} {'Mean(ms)':>10} {'p50(ms)':>9} {'p99(ms)':>9} {'Bursts':>8}",
         "-" * 78,
     ]
     backends: dict[str, dict[str, dict[str, Any]]] = report["backends"]
-    for backend in ("io_uring", "pread"):
-        if backend not in backends:
-            lines.append(f"{backend:<10} {'(unavailable)':<22}")
-            continue
+    for backend in backends:
         for key, label in (("expert_3x576k", "3x576 KiB expert x4"), ("ple_16x4k", "16x4 KiB PLE sparse")):
             m = backends[backend][key]
             lines.append(
@@ -547,13 +539,14 @@ def build_parser() -> argparse.ArgumentParser:
     generate.set_defaults(_max_context_explicit=False)
     generate.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
     generate.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
-    generate.add_argument(
-        "--cache-policy",
-        choices=("lfu", "lru"),
-        default="lfu",
-        help="Expert residency eviction policy (default: lfu).",
-    )
     generate.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
+    generate.add_argument(
+        "--prefetch-k",
+        type=int,
+        default=None,
+        help="How many of the top predicted experts of the next layer Lookahead prefetch reads "
+        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 6).",
+    )
     generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
     generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
     generate.add_argument(
@@ -602,69 +595,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=42,
         help="Random seed for probe offsets and file payload (default: 42).",
     )
-
-    bench = subparsers.add_parser(
-        "benchmark",
-        help="Run Parity-gated cold/warm benchmarks against local llama.cpp baselines.",
-        description="Run Tier 2/Tier 3 Parity checks and cold/warm tg128 and pp512 benchmarks.",
-    )
-    bench.add_argument(
-        "-m",
-        "--model",
-        type=Path,
-        default=None,
-        help="Path to a GGUF file or directory (default: download/use Pinned GGUF).",
-    )
-    bench.add_argument(
-        "--parity-only",
-        action="store_true",
-        help="Run Tier 2 and Tier 3 Parity gates only and skip timed benchmarks.",
-    )
-    bench.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON output instead of a human-readable summary.",
-    )
-    bench.add_argument(
-        "--out-dir",
-        type=Path,
-        default=None,
-        help="Optional directory to persist Parity and benchmark JSON reports.",
-    )
-    bench.add_argument("-r", "--reps", type=int, default=3, help="Repetitions for timed benchmark cells (default: 3).")
-    bench.add_argument(
-        "--max-context",
-        type=int,
-        default=4608,
-        help="Maximum context length for KV cache and depth tests (default: 4608).",
-    )
-    bench.add_argument(
-        "--tier3-depth",
-        type=int,
-        default=2048,
-        help="Prompt depth for Tier 3 multi-chunk Conveyor prefill Parity (default: 2048).",
-    )
-    bench.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
-    bench.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
-    bench.add_argument(
-        "--llama-cpp-dir",
-        type=Path,
-        default=None,
-        help="Path to local CUDA llama.cpp checkout (default: ~/opt/llama.cpp).",
-    )
-    bench.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
-    bench.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
-    bench.add_argument(
-        "--device",
-        type=str,
-        default=None,
-        help="Target compute device (default: cuda if available else cpu).",
-    )
-    bench.add_argument(
-        "--no-baselines",
-        action="store_true",
-        help="Skip llama-bench and magnitude baseline comparisons.",
-    )
     return parser
 
 
@@ -692,60 +622,6 @@ def _validate_generate_args(args: argparse.Namespace) -> str | None:
     if args.raw and args.system is not None:
         return "--system cannot be used with --raw."
     return None
-
-
-def _validate_benchmark_args(args: argparse.Namespace) -> str | None:
-    if args.reps < 1:
-        return f"--reps must be >= 1, got {args.reps}."
-    if args.tier3_depth < 1:
-        return f"--tier3-depth must be >= 1, got {args.tier3_depth}."
-    return _validate_cache_and_context_args(args)
-
-
-def _run_benchmark(
-    args: argparse.Namespace,
-    *,
-    stdout: TextIO,
-    stderr: TextIO,
-) -> int:
-    if (err_msg := _validate_benchmark_args(args)) is not None:
-        stderr.write(f"qwen4-ssd benchmark error: {err_msg}\n")
-        stderr.flush()
-        return 2
-
-    from .benchmark import ParityGateError, format_benchmark_report, run_benchmark
-
-    try:
-        report = run_benchmark(
-            model=args.model,
-            parity_only=args.parity_only,
-            out_dir=args.out_dir,
-            reps=args.reps,
-            max_context=args.max_context,
-            tier3_depth=args.tier3_depth,
-            vram_cache_mb=args.vram_cache_mb,
-            ram_cache_mb=args.ram_cache_mb,
-            llama_cpp_dir=args.llama_cpp_dir,
-            no_verify=args.no_verify,
-            sha256=args.sha256,
-            device=args.device,
-            run_baselines=not args.no_baselines,
-        )
-    except (ParityGateError, OSError, RuntimeError, ValueError) as exc:
-        stderr.write(f"qwen4-ssd benchmark error: {exc}\n")
-        stderr.flush()
-        return 1
-    except KeyboardInterrupt:
-        stderr.write("qwen4-ssd benchmark interrupted.\n")
-        stderr.flush()
-        return 130
-
-    if args.json:
-        stdout.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    else:
-        stdout.write(format_benchmark_report(report) + "\n")
-    stdout.flush()
-    return 0
 
 
 def _run_generate(
@@ -783,8 +659,8 @@ def _run_generate(
                 max_seq_len=max_seq_len,
                 vram_cache_mb=args.vram_cache_mb,
                 ram_cache_mb=args.ram_cache_mb,
-                cache_policy=args.cache_policy,
                 prefetch=not args.no_prefetch,
+                **({} if args.prefetch_k is None else {"prefetch_k": args.prefetch_k}),
             ) as engine,
         ):
             tok_source = model._block_readers[0].path if model._block_readers else args.model
@@ -879,7 +755,7 @@ def main(
         except ValueError as exc:
             print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 2
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
             return 1
         except KeyboardInterrupt:
@@ -890,9 +766,6 @@ def main(
         else:
             print(_format_bench_table(report), file=out_stream)
         return 0
-
-    if args.command == "benchmark":
-        return _run_benchmark(args, stdout=out_stream, stderr=err_stream)
 
     print(f"qwen4-ssd subcommand {args.command!r} is not implemented yet.", file=err_stream)
     return 1

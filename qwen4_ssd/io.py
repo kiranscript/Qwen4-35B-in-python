@@ -1,4 +1,11 @@
-"""Zero-copy-friendly O_DIRECT BlockReader with io_uring shim and threaded pread fallback."""
+"""O_DIRECT reads through a small C io_uring reader (ADR-0002).
+
+Routed experts are read with :meth:`BlockReader.submit`: page-aligned reads straight into caller-owned page-aligned
+memory, with no copy. Everything else (PLE table rows, tensors read by the eager path, the SSD probe) goes through
+:meth:`BlockReader.read_batch`, which reads unaligned ranges through a page-aligned bounce buffer.
+
+``gcc`` is required: the reader is a ~150-line C file compiled on first use and cached.
+"""
 
 from __future__ import annotations
 
@@ -8,20 +15,21 @@ import hashlib
 import mmap
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import threading
-import time
 import uuid
-from collections import deque
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, Self
 
 PAGE_SIZE = 4096
-MAX_QUEUE_DEPTH = 8
+# Long reads are split into reads of this size: it is what the prototype measured fastest on the target SSD.
+CHUNK_BYTES = 580 * 1024
+MAX_GROUPS = 4096
+_SYNC_BATCH = 64
 ReadRequest = tuple[int, int] | tuple[int, int, Any]
 ReadResult = bytes | memoryview
 
@@ -29,17 +37,21 @@ _SHIM_CACHE: dict[Path, ctypes.CDLL] = {}
 _SHIM_LOCK = threading.Lock()
 _U64P = ctypes.POINTER(ctypes.c_uint64)
 _U32P = ctypes.POINTER(ctypes.c_uint32)
-_I64P = ctypes.POINTER(ctypes.c_int64)
-_VP = ctypes.POINTER(ctypes.c_void_p)
-_URING_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
-    ("q4_uring_create", [ctypes.c_int, ctypes.c_uint], ctypes.c_void_p),
-    ("q4_uring_destroy", [ctypes.c_void_p], None),
-    ("q4_uring_read_batch", [ctypes.c_void_p, ctypes.c_uint, _U64P, _U32P, _VP, _I64P], ctypes.c_int),
+_RING_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("q4_ring_open", [ctypes.c_int, ctypes.c_uint], ctypes.c_void_p),
+    ("q4_ring_close", [ctypes.c_void_p], None),
+    ("q4_ring_submit", [ctypes.c_void_p, ctypes.c_uint, _U64P, _U32P, _U64P, ctypes.c_int], ctypes.c_int),
+    ("q4_ring_done", [ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+    ("q4_ring_wait", [ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
 )
 
 
+class MissingCompilerError(RuntimeError):
+    """``gcc`` is needed to build the io_uring reader and is not installed."""
+
+
 def compile_io_uring_shim() -> ctypes.CDLL:
-    """Compile (on demand) and load the cached zero-dependency ``_io_uring.c`` shared library."""
+    """Compile (on first use) and load the cached zero-dependency ``_io_uring.c`` shared library."""
     c_path = Path(__file__).with_name("_io_uring.c")
     if not c_path.is_file():
         raise RuntimeError(f"Missing io_uring C source at {c_path}.")
@@ -51,6 +63,11 @@ def compile_io_uring_shim() -> ctypes.CDLL:
         if so_path in _SHIM_CACHE:
             return _SHIM_CACHE[so_path]
         if not so_path.is_file():
+            if shutil.which("gcc") is None:
+                raise MissingCompilerError(
+                    "gcc is required to build the io_uring reader but was not found on PATH. "
+                    "Install it (Debian/Ubuntu: sudo apt install gcc) and try again."
+                )
             cache_dir.mkdir(parents=True, exist_ok=True)
             tmp = cache_dir / f".{so_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp.so"
             try:
@@ -66,7 +83,7 @@ def compile_io_uring_shim() -> ctypes.CDLL:
             finally:
                 tmp.unlink(missing_ok=True)
         lib = ctypes.CDLL(str(so_path), use_errno=True)
-        for fn_name, argtypes, restype in _URING_SIGS:
+        for fn_name, argtypes, restype in _RING_SIGS:
             fn = getattr(lib, fn_name)
             fn.argtypes, fn.restype = argtypes, restype
         _SHIM_CACHE[so_path] = lib
@@ -168,40 +185,92 @@ class _Read:
     direct: bool
 
 
-@dataclass
-class AsyncReadHandle:
-    reader: BlockReader
-    future: Future[list[ReadResult]]
-    done: bool = False
-    elapsed_seconds: float = 0.0
-
-
 class BlockReader:
-    """Batched O_DIRECT reads. Requests and results have matching order.
+    """One file opened with ``O_DIRECT`` and one rolling io_uring ring. Use it from a single thread.
 
-    Supply (offset, length) for bytes or (offset, length, writable_destination)
-    to fill a caller-owned buffer. One driver thread runs every batch. A blocking
-    ``read_batch`` overtakes queued async batches at the next wave boundary.
+    ``submit`` queues a group of page-aligned reads into memory the caller owns and returns at once; ``done`` checks
+    the group without blocking and ``wait`` blocks until it is complete. Every group must be waited on exactly once,
+    and its destination memory must stay alive and untouched until then. ``read_batch`` is the blocking, unaligned
+    convenience on top.
     """
 
-    def __init__(self, path: Path, fd: int, queue_depth: int, pin_memory: bool, lib: ctypes.CDLL | None) -> None:
+    def __init__(self, path: Path, fd: int, lib: ctypes.CDLL) -> None:
         self.path, self._fd = path, fd
         self.file_size = os.fstat(fd).st_size
-        self.queue_depth = queue_depth
-        self.max_inflight_observed = 0
-        self._pin_memory = pin_memory
-        self._buffers: list[AlignedBuffer | None] = [None] * queue_depth
-        self._state_lock = threading.Lock()
         self.closed = False
         self._lib = lib
-        self._ring = lib.q4_uring_create(fd, queue_depth) if lib is not None else None
-        self.backend_name = "io_uring" if self._ring else "pread"
-        self._pread = None if self._ring else ThreadPoolExecutor(max_workers=queue_depth)
-        # The driver owns the ring and bounce slots until every completion in a wave arrives.
-        self._driver = ThreadPoolExecutor(max_workers=1)
-        self._urgent: deque[tuple[tuple[ReadRequest, ...], Future[list[ReadResult]]]] = deque()
+        self._ring = lib.q4_ring_open(fd, CHUNK_BYTES)
+        if not self._ring:
+            err = ctypes.get_errno()
+            raise OSError(
+                err,
+                f"io_uring is not available here ({os.strerror(err)}). The engine needs it to read experts from "
+                f"disk; check that the kernel allows io_uring (sysctl kernel.io_uring_disabled) and that no sandbox "
+                f"blocks it.",
+                str(path),
+            )
+        self._free_groups = list(range(MAX_GROUPS - 1, 0, -1))
+        self._open_groups: set[int] = set()
+        self._bounce: list[AlignedBuffer] = []
 
-    def _prepare(self, request: ReadRequest, slot: int) -> _Read:
+    def submit(self, reads: Sequence[tuple[int, int, int]]) -> int:
+        """Queue ``(file_offset, length, destination_address)`` reads and return their group.
+
+        Offsets, lengths and addresses must be multiples of 4096. A read may run past the end of the file; it then
+        fills what the file has.
+        """
+        return self._queue(reads)
+
+    def _queue(self, reads: Sequence[tuple[int, int, int]]) -> int:
+        if self.closed:
+            raise ValueError("BlockReader is closed.")
+        for offset, length, address in reads:
+            if offset % PAGE_SIZE or length % PAGE_SIZE or address % PAGE_SIZE or min(offset, length, address) < 0:
+                raise ValueError(
+                    f"O_DIRECT reads need a 4096-byte aligned offset, length and address, got "
+                    f"({offset}, {length}, {address})."
+                )
+            if offset >= self.file_size and length:
+                raise EOFError(f"Read at {offset} starts past the end of the file ({self.file_size} bytes).")
+        if not self._free_groups:
+            raise RuntimeError(f"More than {MAX_GROUPS - 1} read groups are waiting to be awaited.")
+        group = self._free_groups.pop()
+        self._open_groups.add(group)
+        n = len(reads)
+        rc = self._lib.q4_ring_submit(
+            self._ring,
+            n,
+            (ctypes.c_uint64 * n)(*(r[0] for r in reads)),
+            (ctypes.c_uint32 * n)(*(r[1] for r in reads)),
+            (ctypes.c_uint64 * n)(*(r[2] for r in reads)),
+            group,
+        )
+        if rc < 0:
+            self._finish(group)
+            raise OSError(-rc, os.strerror(-rc), str(self.path))
+        return group
+
+    def done(self, group: int) -> bool:
+        """Whether every read of ``group`` has completed. Does not block, and does not release the group."""
+        if group not in self._open_groups:
+            raise ValueError(f"Read group {group} is not waiting to be awaited.")
+        return bool(self._lib.q4_ring_done(self._ring, group))
+
+    def wait(self, group: int) -> None:
+        """Block until ``group`` is complete. Raises ``OSError`` if any of its reads failed or came back short."""
+        if group not in self._open_groups:
+            raise ValueError(f"Read group {group} is not waiting to be awaited.")
+        rc = self._finish(group)
+        if rc < 0:
+            raise OSError(-rc, os.strerror(-rc) if rc != -errno.EIO else "short read", str(self.path))
+
+    def _finish(self, group: int) -> int:
+        rc = int(self._lib.q4_ring_wait(self._ring, group))
+        self._open_groups.discard(group)
+        self._free_groups.append(group)
+        return rc
+
+    def _prepare(self, request: ReadRequest, index: int) -> _Read:
         if len(request) not in (2, 3):
             raise ValueError("A read request needs offset, length and optionally a destination.")
         offset, length = request[:2]
@@ -219,41 +288,20 @@ class BlockReader:
             dst_address = ctypes.addressof(ctypes.c_char.from_buffer(dst))
             if dst_address % PAGE_SIZE == 0:
                 return _Read(offset, dst[:length], slice(0, length), dst, True)
-        buf = self._buffers[slot]
-        if buf is None or buf.size < aligned_len:
-            buf = self._buffers[slot] = AlignedBuffer(aligned_len, pin_memory=self._pin_memory)
-        return _Read(aligned_off, buf.view[:aligned_len], slice(head, needed), dst, False)
+        while len(self._bounce) <= index:
+            self._bounce.append(AlignedBuffer(0))
+        if self._bounce[index].size < aligned_len:
+            self._bounce[index] = AlignedBuffer(aligned_len)
+        return _Read(aligned_off, self._bounce[index].view[:aligned_len], slice(head, needed), dst, False)
 
-    def _read_wave(self, requests: Sequence[ReadRequest]) -> list[ReadResult]:
+    def _read_some(self, requests: Sequence[ReadRequest]) -> list[ReadResult]:
         ops = [self._prepare(request, i) for i, request in enumerate(requests)]
         active = [op for op in ops if op.buffer]
-        n = len(active)
-        if n:
-            if self._pread is not None:
-                futures = [self._pread.submit(os.preadv, self._fd, [op.buffer], op.offset) for op in active]
-                # Join the whole wave before any caller can reuse its buffers after an error.
-                wait(futures)
-                counts = [future.result() for future in futures]
-            else:
-                assert self._lib is not None and self._ring is not None
-                counts_c = (ctypes.c_int64 * n)()
-                rc = self._lib.q4_uring_read_batch(
-                    self._ring,
-                    n,
-                    (ctypes.c_uint64 * n)(*(op.offset for op in active)),
-                    (ctypes.c_uint32 * n)(*(len(op.buffer) for op in active)),
-                    (ctypes.c_void_p * n)(*(ctypes.addressof(ctypes.c_char.from_buffer(op.buffer)) for op in active)),
-                    counts_c,
-                )
-                if rc < 0:
-                    raise OSError(-rc, os.strerror(-rc), str(self.path))
-                counts = list(counts_c)
-            self.max_inflight_observed = max(self.max_inflight_observed, n)
-            for op, count in zip(active, counts, strict=True):
-                if count < 0:
-                    raise OSError(-count, os.strerror(-count), str(self.path))
-                if count < op.payload.stop:
-                    raise EOFError(f"Short read at {op.offset}: needed {op.payload.stop} bytes, got {count}.")
+        if active:
+            group = self._queue(
+                [(op.offset, len(op.buffer), ctypes.addressof(ctypes.c_char.from_buffer(op.buffer))) for op in active]
+            )
+            self.wait(group)
         results: list[ReadResult] = []
         for op in ops:
             payload = op.buffer[op.payload]
@@ -266,60 +314,18 @@ class BlockReader:
                 results.append(out)
         return results
 
-    def _read_batch(self, requests: Sequence[ReadRequest]) -> list[ReadResult]:
-        results: list[ReadResult] = []
-        for start in range(0, len(requests), self.queue_depth):
-            results.extend(self._read_wave(requests[start : start + self.queue_depth]))
-        return results
-
-    def _serve_urgent(self) -> float:
-        """Run waiting blocking reads on the driver thread and return the seconds spent."""
-        t0 = time.perf_counter()
-        while self._urgent:
-            requests, future = self._urgent.popleft()
-            try:
-                future.set_result(self._read_batch(requests))
-            except BaseException as exc:
-                future.set_exception(exc)
-        return time.perf_counter() - t0
-
-    def _run_timed_batch(self, requests: Sequence[ReadRequest], handle: AsyncReadHandle) -> list[ReadResult]:
-        t0 = time.perf_counter()
-        urgent_seconds = 0.0
-        try:
-            results: list[ReadResult] = []
-            for start in range(0, len(requests), self.queue_depth):
-                urgent_seconds += self._serve_urgent()
-                results.extend(self._read_wave(requests[start : start + self.queue_depth]))
-            return results
-        finally:
-            handle.elapsed_seconds = time.perf_counter() - t0 - urgent_seconds
-
-    def submit_async(self, requests: Sequence[ReadRequest]) -> AsyncReadHandle:
-        with self._state_lock:
-            if self.closed:
-                raise ValueError("BlockReader is closed.")
-            handle = AsyncReadHandle(self, cast(Future[list[ReadResult]], None))
-            handle.future = self._driver.submit(self._run_timed_batch, tuple(requests), handle)
-            return handle
-
-    def wait_async(self, handle: AsyncReadHandle) -> list[ReadResult]:
-        with self._state_lock:
-            if handle.reader is not self:
-                raise ValueError("AsyncReadHandle belongs to another BlockReader.")
-            if handle.done:
-                raise RuntimeError("AsyncReadHandle has already been awaited.")
-            handle.done = True
-        return handle.future.result()
-
     def read_batch(self, requests: Sequence[ReadRequest]) -> list[ReadResult]:
-        future: Future[list[ReadResult]] = Future()
-        with self._state_lock:
-            if self.closed:
-                raise ValueError("BlockReader is closed.")
-            self._urgent.append((tuple(requests), future))
-            self._driver.submit(self._serve_urgent)
-        return future.result()
+        """Read ``(offset, length)`` or ``(offset, length, writable_destination)`` ranges, in request order.
+
+        Any offset and length work: unaligned ranges are read through a page-aligned bounce buffer. A destination
+        that is page-aligned and a whole number of pages is read into directly.
+        """
+        if self.closed:
+            raise ValueError("BlockReader is closed.")
+        results: list[ReadResult] = []
+        for start in range(0, len(requests), _SYNC_BATCH):
+            results.extend(self._read_some(requests[start : start + _SYNC_BATCH]))
+        return results
 
     def read(self, offset: int, length: int) -> bytes:
         result = self.read_batch([(offset, length)])[0]
@@ -331,17 +337,14 @@ class BlockReader:
         return length
 
     def close(self) -> None:
-        with self._state_lock:
-            if self.closed:
-                return
-            self.closed = True
-            self._driver.shutdown(wait=True)
-            if self._pread is not None:
-                self._pread.shutdown(wait=True)
-            if self._ring and self._lib is not None:
-                self._lib.q4_uring_destroy(self._ring)
-            self._buffers.clear()
-            os.close(self._fd)
+        if self.closed:
+            return
+        self.closed = True
+        for group in list(self._open_groups):
+            self._finish(group)
+        self._lib.q4_ring_close(self._ring)
+        self._bounce.clear()
+        os.close(self._fd)
 
     def __enter__(self) -> Self:
         return self
@@ -350,17 +353,10 @@ class BlockReader:
         self.close()
 
 
-def open_block_reader(
-    path: str | os.PathLike[str],
-    *,
-    use_io_uring: bool = True,
-    queue_depth: int = MAX_QUEUE_DEPTH,
-    pin_memory: bool = True,
-) -> BlockReader:
-    """Open ``path`` with ``O_DIRECT`` using ``io_uring`` (or threaded ``pread`` fallback)."""
-    if not isinstance(queue_depth, int) or isinstance(queue_depth, bool) or queue_depth < 1:
-        raise ValueError(f"queue_depth must be an integer >= 1, got {queue_depth!r}.")
-    effective_qd, file_path = min(queue_depth, MAX_QUEUE_DEPTH), Path(path)
+def open_block_reader(path: str | os.PathLike[str]) -> BlockReader:
+    """Open ``path`` with ``O_DIRECT`` and an io_uring ring. Needs ``gcc`` the first time, to build the reader."""
+    file_path = Path(path)
+    lib = compile_io_uring_shim()
     o_direct = getattr(os, "O_DIRECT", 0)
     if o_direct == 0:
         raise OSError(errno.ENOTSUP, "O_DIRECT is not supported on this platform.", str(file_path))
@@ -376,13 +372,7 @@ def open_block_reader(
             ) from exc
         raise
     try:
-        lib = None
-        if use_io_uring:
-            try:
-                lib = compile_io_uring_shim()
-            except (OSError, RuntimeError):
-                pass
-        return BlockReader(file_path, fd, effective_qd, pin_memory, lib)
+        return BlockReader(file_path, fd, lib)
     except BaseException:
         os.close(fd)
         raise

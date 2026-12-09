@@ -568,7 +568,7 @@ def _build_tiny_generate_gguf(
         hc_lowrank=32,
         num_experts=4,
         num_experts_per_tok=2,
-        moe_intermediate_size=64,
+        moe_intermediate_size=256,  # whole 4 KiB pages per expert matrix
         shared_expert_intermediate_size=64,
         ple_layer_ids=(2,),
         ple_embed_dim=512,
@@ -784,7 +784,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
     assert parsed.top_p == 1.0
     assert parsed.top_k == 0
     assert parsed.seed == 0
-    assert parsed.cache_policy == "lfu"
     assert parsed.max_tokens == 256
 
     err_unverified = io.StringIO()
@@ -801,7 +800,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
         with load_gguf(gguf_path, device=device, expected_sha256=digest) as ref_model, Engine(
             ref_model,
             max_seq_len=ref_model.config.max_position_embeddings,
-            cache_policy="lru",
             prefetch=False,
         ) as ref_engine:
             assert ref_model.dtype == torch.float32
@@ -835,8 +833,6 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
                 "0.1",
                 "--ram-cache-mb",
                 "0.1",
-                "--cache-policy",
-                "lru",
                 "--no-prefetch",
                 "--sha256",
                 digest,
@@ -971,6 +967,8 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
         )
         assert "VRAM budget exceeded" in vram_err.getvalue()
 
+    if not torch.cuda.is_available():  # the shipped console script has no CPU decode path
+        return
     cli_bin = Path(sys.executable).parent / "qwen4-ssd"
     proc = subprocess.run(
         [
@@ -984,7 +982,7 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
             "3",
             "--no-verify",
             "--device",
-            "cpu",
+            "cuda",
             "--stats",
         ],
         capture_output=True,
@@ -1035,6 +1033,8 @@ def test_cli_interactive_chat_preserves_state_and_handles_reset_exit_eof(tmp_pat
         assert "reset" in chat_err.getvalue().lower()
     assert all(reader.closed for reader in model._block_readers)
 
+    if not torch.cuda.is_available():  # the shipped console script has no CPU decode path
+        return
     cli_bin = Path(sys.executable).parent / "qwen4-ssd"
     proc = subprocess.run(
         [
@@ -1046,7 +1046,7 @@ def test_cli_interactive_chat_preserves_state_and_handles_reset_exit_eof(tmp_pat
             "3",
             "--no-verify",
             "--device",
-            "cpu",
+            "cuda",
             "--stats",
         ],
         input="hello\nworld\n/reset\nhello\n/quit\n",

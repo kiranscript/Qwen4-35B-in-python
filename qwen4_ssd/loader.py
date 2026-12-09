@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import struct
@@ -23,7 +24,7 @@ from gguf import (
 )
 
 from .config import Qwen4Config
-from .io import BlockReader, open_block_reader
+from .io import BlockReader, compile_io_uring_shim, open_block_reader
 from .model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, GatedDeltaNet, QuantLinear, Qwen4Model
 from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0, quant_type_from_ggml
 from .residency import DEFAULT_VRAM_RESERVE_BYTES, _resolve_device
@@ -95,6 +96,48 @@ def compute_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+_VERIFIED_CACHE_FILENAME = "verified_gguf_hashes.json"
+_VERIFIED_CACHE_MAX_ENTRIES = 64
+
+
+def _verified_cache_path() -> Path:
+    root = os.environ.get("QWEN4_SSD_CACHE_DIR") or (Path.home() / ".cache" / "qwen4_ssd")
+    return Path(root).expanduser() / _VERIFIED_CACHE_FILENAME
+
+
+def _stat_key(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _read_verified_cache() -> dict[str, str]:
+    try:
+        raw = json.loads(_verified_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _record_verified_digest(st: os.stat_result, digest: str) -> None:
+    """Remember a digest that was just verified against the file's device, inode, size and mtime."""
+    entries = _read_verified_cache()
+    key = _stat_key(st)
+    entries.pop(key, None)
+    entries[key] = digest.lower()
+    while len(entries) > _VERIFIED_CACHE_MAX_ENTRIES:
+        entries.pop(next(iter(entries)))
+    cache_path = _verified_cache_path()
+    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(json.dumps(entries), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        # A cache that cannot be written only costs a re-hash next time.
+        tmp_path.unlink(missing_ok=True)
+
+
 def _matching_verified_stat_token(
     path: Path,
     *,
@@ -106,6 +149,31 @@ def _matching_verified_stat_token(
         return False
     st = path.stat()
     return verified_stat_token == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, expected_digest.lower())
+
+
+def _actual_sha256(
+    path: Path,
+    *,
+    expected_digest: str,
+    verified_stat_token: tuple[int, int, int, int, str] | None,
+) -> str:
+    """Return the file's SHA-256, skipping the hash pass when this exact file was already verified.
+
+    The skip is keyed by device, inode, size and mtime; any change to those re-hashes in full.
+    A digest is only ever recorded after a full hash matched what was expected.
+    """
+    expected = expected_digest.lower()
+    if _matching_verified_stat_token(
+        path, verify=True, expected_digest=expected, verified_stat_token=verified_stat_token
+    ):
+        return expected
+    st = path.stat()
+    if _read_verified_cache().get(_stat_key(st)) == expected:
+        return expected
+    actual = compute_sha256(path)
+    if actual == expected and path.stat() == st:
+        _record_verified_digest(st, actual)
+    return actual
 
 
 def resolve_gguf_path(
@@ -168,15 +236,8 @@ def resolve_gguf_path(
                 f"expected {active_manifest.size_bytes} bytes, got {actual_size} bytes."
             )
         expected_manifest_sha = active_manifest.sha256.lower()
-        actual_sha = (
-            expected_manifest_sha
-            if _matching_verified_stat_token(
-                path,
-                verify=verify,
-                expected_digest=expected_manifest_sha,
-                verified_stat_token=_verified_stat_token,
-            )
-            else compute_sha256(path)
+        actual_sha = _actual_sha256(
+            path, expected_digest=expected_manifest_sha, verified_stat_token=_verified_stat_token
         )
         if actual_sha != expected_manifest_sha:
             raise ValueError(
@@ -195,16 +256,7 @@ def resolve_gguf_path(
         if not verify:
             raise ValueError("Cannot skip SHA-256 verification when expected_sha256 is provided.")
         expected_digest = expected_sha256.lower()
-        actual_sha = (
-            expected_digest
-            if _matching_verified_stat_token(
-                path,
-                verify=verify,
-                expected_digest=expected_digest,
-                verified_stat_token=_verified_stat_token,
-            )
-            else compute_sha256(path)
-        )
+        actual_sha = _actual_sha256(path, expected_digest=expected_digest, verified_stat_token=_verified_stat_token)
         if actual_sha != expected_digest:
             raise ValueError(
                 f"GGUF SHA-256 mismatch for {path.name}: expected {expected_sha256.lower()}, got {actual_sha}."
@@ -929,7 +981,6 @@ def _assign_weight(
     target_dtype: torch.dtype,
     expected_shapes: dict[str, tuple[int, ...]],
     loaded_params: set[str],
-    use_triton: bool,
 ) -> None:
     expected_shape = expected_shapes.get(param_name)
     if expected_shape is None:
@@ -945,7 +996,7 @@ def _assign_weight(
             raise ValueError(f"Quantized payload only supported on '.weight' modules, got {param_name!r}.")
         parent_path, _, child_name = mod_path.rpartition(".")
         parent_mod = modules[parent_path]
-        setattr(parent_mod, child_name, QuantLinear(payload.to(device=device), use_triton=use_triton))
+        setattr(parent_mod, child_name, QuantLinear(payload.to(device=device)))
     else:
         module = modules[mod_path]
         materialized = payload.to(device=device, dtype=target_dtype, copy=True).contiguous()
@@ -964,7 +1015,6 @@ def _load_deltanet_tensor(
     target_dtype: torch.dtype,
     expected_shapes: dict[str, tuple[int, ...]],
     loaded_params: set[str],
-    use_triton: bool,
 ) -> None:
     prefix = f"layers.{layer_idx}.linear_attn"
     num_k = config.linear_num_key_heads
@@ -983,7 +1033,6 @@ def _load_deltanet_tensor(
             target_dtype=target_dtype,
             expected_shapes=expected_shapes,
             loaded_params=loaded_params,
-            use_triton=use_triton,
         )
 
     if suffix == "attn_qkv_gate.weight":
@@ -1030,16 +1079,23 @@ def _load_deltanet_tensor(
         assign("out_proj.weight", payload)
         deltanet = cast(GatedDeltaNet, modules[prefix])
         deltanet.ssm_out_gguf_v_order = True
-        deltanet.use_triton = use_triton
         return
     raise ValueError(f"Unsupported DeltaNet GGUF tensor blk.{layer_idx}.{suffix!r}.")
+
+
+EXPERT_PAGE_BYTES = 4096
 
 
 def _build_layer_expert_offsets(
     layer_idx: int,
     config: Qwen4Config,
     layer_exps: dict[str, GGUFTensorInfo],
-) -> list[ExpertOffset]:
+) -> tuple[list[ExpertOffset], int]:
+    """Return the layer's per-expert file offsets and its head offset (file offset modulo 4 KiB).
+
+    Zero-copy O_DIRECT reads need every Routed expert matrix to be a whole number of 4 KiB pages, so that
+    every expert in the layer (and its gate, up and down matrices) starts at the same offset within a page.
+    """
     expected_keys = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
     missing = [k for k in expected_keys if k not in layer_exps]
     if missing:
@@ -1069,7 +1125,25 @@ def _build_layer_expert_offsets(
     gate_bytes = gate_info.n_bytes // config.num_experts
     up_bytes = up_info.n_bytes // config.num_experts
     down_bytes = down_info.n_bytes // config.num_experts
-    return [
+    for matrix, info, per_expert in (
+        ("gate", gate_info, gate_bytes),
+        ("up", up_info, up_bytes),
+        ("down", down_info, down_bytes),
+    ):
+        if per_expert * config.num_experts != info.n_bytes or per_expert % EXPERT_PAGE_BYTES:
+            raise ValueError(
+                f"Layer {layer_idx} routed {matrix} matrices are {info.n_bytes / config.num_experts:g} bytes per "
+                f"expert, not a whole number of {EXPERT_PAGE_BYTES}-byte pages. Zero-copy reads need every "
+                f"routed expert matrix to be whole pages so that all experts in a layer share one head offset."
+            )
+    heads = [info.data_offset % EXPERT_PAGE_BYTES for info in (gate_info, up_info, down_info)]
+    head_offset = heads[0]
+    if len(set(heads)) != 1:
+        raise ValueError(
+            f"Layer {layer_idx} routed gate/up/down matrices do not share one head offset within a "
+            f"{EXPERT_PAGE_BYTES}-byte page: {heads[0]}, {heads[1]}, {heads[2]}."
+        )
+    offsets = [
         ExpertOffset(
             gate_offset=gate_info.data_offset + e * gate_bytes,
             gate_bytes=gate_bytes,
@@ -1083,6 +1157,7 @@ def _build_layer_expert_offsets(
         )
         for e in range(config.num_experts)
     ]
+    return offsets, head_offset
 
 
 _LAYER_DIRECT_MAP = {
@@ -1100,8 +1175,6 @@ def load_gguf(
     max_seq_len: int | None = None,
     vram_budget_bytes: int | None = None,
     reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
-    use_io_uring: bool = True,
-    use_triton: bool = True,
     residency: bool = True,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
@@ -1113,6 +1186,8 @@ def load_gguf(
     """Load an unmodified quantized ``qwen4exp`` GGUF directly with zero mmap and O_DIRECT streaming."""
     if dtype not in {torch.bfloat16, torch.float16, torch.float32}:
         raise ValueError(f"Unsupported target weight dtype: {dtype}.")
+    # Fail now, not after minutes of hashing a 32 GB file, if the io_uring reader cannot be built (no gcc).
+    compile_io_uring_shim()
 
     target_device = _resolve_device(device)
     path = resolve_gguf_path(
@@ -1156,10 +1231,9 @@ def load_gguf(
             target_dtype=target_dt,
             expected_shapes=expected_shapes,
             loaded_params=loaded_params,
-            use_triton=use_triton,
         )
 
-    reader: BlockReader = open_block_reader(path, use_io_uring=use_io_uring)
+    reader: BlockReader = open_block_reader(path)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
         model.attach_block_reader(reader)
@@ -1248,7 +1322,6 @@ def load_gguf(
                     target_dtype=target_dt,
                     expected_shapes=expected_shapes,
                     loaded_params=loaded_params,
-                    use_triton=use_triton,
                 )
             elif suffix in _LAYER_QSA_MAP:
                 assign(f"{lp}.{_LAYER_QSA_MAP[suffix]}", payload, target_dt)
@@ -1264,13 +1337,13 @@ def load_gguf(
 
         expert_scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
         for layer_idx in range(config.num_hidden_layers):
-            offsets = _build_layer_expert_offsets(layer_idx, config, routed_expert_infos[layer_idx])
+            offsets, head_offset = _build_layer_expert_offsets(layer_idx, config, routed_expert_infos[layer_idx])
+            model.expert_head_offsets[layer_idx] = head_offset
             for exp_id, loc in enumerate(offsets):
                 model.expert_offsets[(layer_idx, exp_id)] = loc
             cast(DecoderLayer, model.layers[layer_idx]).mlp.experts.set_streaming(
                 reader,
                 offsets,
-                use_triton=use_triton,
                 scratch=expert_scratch,
                 stats_callback=model._record_nvme_read,
             )

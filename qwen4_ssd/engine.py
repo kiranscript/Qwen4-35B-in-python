@@ -11,9 +11,16 @@ from typing import Self
 import numpy as np
 import torch
 
+from .graphs import DecodeGraphs
 from .loader import VRAMBudget, check_vram_budget, resolve_max_seq_len
 from .model import Qwen4Model
-from .residency import DEFAULT_RAM_RESERVE_BYTES, DEFAULT_VRAM_RESERVE_BYTES, ResidencyManager
+from .residency import (
+    DEFAULT_DECAY_HALF_LIFE_TOKENS,
+    DEFAULT_PREFETCH_K,
+    DEFAULT_RAM_RESERVE_BYTES,
+    DEFAULT_VRAM_RESERVE_BYTES,
+    ResidencyManager,
+)
 from .state import Qwen4State, state_vram_bytes
 
 
@@ -85,10 +92,12 @@ class Engine:
         residency: bool | ResidencyManager | None = None,
         vram_cache_mb: float | None = None,
         ram_cache_mb: float | None = None,
-        cache_policy: str = "lfu",
         prefetch: bool = True,
+        prefetch_k: int = DEFAULT_PREFETCH_K,
         ram_reserve_bytes: int = DEFAULT_RAM_RESERVE_BYTES,
         ram_budget_bytes: int | None = None,
+        spare_slots: int | None = None,
+        decay_half_life: float = DEFAULT_DECAY_HALF_LIFE_TOKENS,
     ) -> None:
         self.model = model.eval()
         self.config = model.config
@@ -117,14 +126,17 @@ class Engine:
             vram_reserve_bytes=reserve_bytes,
             vram_cache_mb=vram_cache_mb,
             ram_cache_mb=ram_cache_mb,
-            cache_policy=cache_policy,
             prefetch=prefetch,
+            prefetch_k=prefetch_k,
             ram_reserve_bytes=ram_reserve_bytes,
             ram_budget_bytes=ram_budget_bytes,
+            spare_slots=spare_slots,
+            decay_half_life=decay_half_life,
         )
         self._stats = EngineStats()
         self._nvme_bytes_offset = model._nvme_bytes_read
         self._nvme_seconds_offset = model._nvme_read_seconds
+        self._graphs: DecodeGraphs | None = None
 
     def _init_residency(
         self,
@@ -136,10 +148,12 @@ class Engine:
         vram_reserve_bytes: int,
         vram_cache_mb: float | None,
         ram_cache_mb: float | None,
-        cache_policy: str,
         prefetch: bool,
+        prefetch_k: int,
         ram_reserve_bytes: int,
         ram_budget_bytes: int | None,
+        spare_slots: int | None,
+        decay_half_life: float,
     ) -> ResidencyManager | None:
         if isinstance(residency, ResidencyManager):
             if residency.stats_callback is None:
@@ -167,8 +181,10 @@ class Engine:
             device=self.device,
             vram_cache_mb=vram_cache_mb,
             ram_cache_mb=ram_cache_mb,
-            cache_policy=cache_policy,
             prefetch=prefetch,
+            prefetch_k=prefetch_k,
+            spare_slots=spare_slots,
+            decay_half_life=decay_half_life,
             vram_reserve_bytes=vram_reserve_bytes,
             ram_reserve_bytes=ram_reserve_bytes,
             vram_budget_bytes=res_vram_budget,
@@ -212,6 +228,7 @@ class Engine:
         vram_budget_bytes: int | None = None,
     ) -> Qwen4State:
         """Allocate and attach a fresh ``Qwen4State`` for this engine."""
+        self._graphs = None  # recorded against the old state's buffers
         self._check_budget(
             max_seq_len,
             kv_dtype=kv_dtype,
@@ -262,6 +279,7 @@ class Engine:
 
     def close(self) -> None:
         """Close residency resources and underlying ``BlockReader`` instances."""
+        self._graphs = None
         if self.residency is not None:
             self.residency.close()
         self.model.close()
@@ -418,20 +436,25 @@ class Engine:
 
     @torch.inference_mode()
     def decode_step(self, token_id: int | torch.Tensor) -> torch.Tensor:
-        """Process one token and return next-token logits of shape ``(vocab_size,)``."""
+        """Process one token and return next-token logits of shape ``(vocab_size,)``.
+
+        Replays the recorded CUDA graphs (ADR-0008), which are recorded on the first call.
+        """
         tok = self._validate_single_token(token_id)
+        if self.device.type != "cuda" or self.residency is None:
+            raise RuntimeError("Decoding replays CUDA graphs, so it needs a CUDA device and a GGUF-backed model.")
         if self.state.seq_len + 1 > self.state.max_seq_len:
             raise ValueError(
                 f"Decode at seq_len={self.state.seq_len} exceeds max_seq_len={self.state.max_seq_len}."
             )
         t0 = time.perf_counter()
-        ple_embeddings: dict[int, torch.Tensor] | None = None
+        ple_rows: dict[int, torch.Tensor] = {}
         next_history: np.ndarray | None = None
         if self.config.has_ple:
             if self.state.ple_token_history is None:
                 raise RuntimeError("PLE token history has not been allocated in Qwen4State.")
             prev_history = self.state.ple_token_history.numpy()
-            ple_embeddings = {
+            ple_rows = {
                 layer_idx: table.lookup_decode(tok, prev_history).to(device=self.device, dtype=self.dtype)
                 for layer_idx, table in self.model.ple_tables.items()
             }
@@ -445,8 +468,11 @@ class Engine:
             else:
                 next_history = prev_history
 
-        ids = torch.tensor([tok], dtype=torch.long, device=self.device)
-        logits = self.model(ids, self.state, ple_embeddings=ple_embeddings, residency=self.residency)[0]
+        if self._graphs is None:
+            self._graphs = DecodeGraphs(self.model, self.state, self.residency)
+        embedding = self.model.embed_tokens(torch.tensor([tok], dtype=torch.long, device=self.device))
+        logits = self._graphs.run(embedding.repeat(1, self.config.hc_count), ple_rows)
+        self.state.advance(1)
         if next_history is not None and self.state.ple_token_history is not None:
             self.state.ple_token_history.copy_(torch.from_numpy(next_history))
         self._stats.decode_seconds += time.perf_counter() - t0

@@ -24,6 +24,7 @@ FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset(
         "pytest",
         "cli",
         "benchmarks",
+        "bench",
         "vllm",
         "sglang",
         "flash_linear_attention",
@@ -66,7 +67,7 @@ def test_cli_help_and_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
 
     root_res = subprocess.run([str(cli_bin), "--help"], capture_output=True, text=True, check=False)
     assert root_res.returncode == 0
-    for subcmd in ("generate", "bench-ssd", "benchmark"):
+    for subcmd in ("generate", "bench-ssd"):
         assert subcmd in root_res.stdout
         sub_res = subprocess.run([str(cli_bin), subcmd, "--help"], capture_output=True, text=True, check=False)
         assert sub_res.returncode == 0
@@ -555,6 +556,88 @@ def test_sparse_selection_differs_from_dense_attention() -> None:
 
     max_tail_diff = float((sparse_logits[12:] - dense_logits[12:]).abs().max().item())
     assert max_tail_diff > 1e-3, f"Expected sparse selection to diverge from dense attention, got diff={max_tail_diff}"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("prefill_len", [4, 21])
+def test_sparse_attention_decode_parity_across_group_boundaries_and_past_budget(device: str, prefill_len: int) -> None:
+    # Budget is 2 groups (8 tokens) of ratio 4. Decoding 24 tokens after a prefill that ends on a group boundary
+    # (4) or mid-group (21) crosses six indexer group boundaries and runs far past the budget, so the indexer
+    # must drop old groups while the attention still matches the reference.
+    cfg, hf_cfg = make_tiny_configs(indexer_budget=8, indexer_compress_ratio=4)
+    hf_model, engine = build_parity_models(cfg, hf_cfg, seed=92, device=device)
+
+    gen = torch.Generator(device="cpu").manual_seed(321)
+    tokens = torch.randint(0, cfg.vocab_size, (prefill_len + 24,), generator=gen).tolist()
+
+    with torch.inference_mode():
+        ref = hf_model(input_ids=torch.tensor([tokens], dtype=torch.long, device=device), use_cache=False).logits[0]
+
+    prefill_logits = engine.prefill(tokens[:prefill_len])
+    decode_logits = torch.stack([engine.decode_step(tok) for tok in tokens[prefill_len:]], dim=0)
+    actual = torch.cat([prefill_logits, decode_logits], dim=0)
+
+    assert_parity(actual, ref)
+    assert torch.equal(actual.argmax(dim=-1), ref.argmax(dim=-1))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sparse_attention_tiled_prefill_parity(device: str) -> None:
+    # 16 heads x 600 queries x 600 keys exceeds the attention tile budget, so prefill runs in several query tiles.
+    cfg, hf_cfg = make_tiny_configs(
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        max_position_embeddings=1024,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+    )
+    hf_model, small_engine = build_parity_models(cfg, hf_cfg, seed=97, device=device)
+    engine = Engine(small_engine.model, max_seq_len=1024)
+    gen = torch.Generator(device="cpu").manual_seed(111)
+    tokens = torch.randint(0, cfg.vocab_size, (600,), generator=gen).tolist()
+
+    with torch.inference_mode():
+        ref = hf_model(input_ids=torch.tensor([tokens], dtype=torch.long, device=device), use_cache=False).logits[0]
+    actual = engine.prefill(tokens)
+
+    assert_parity(actual, ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="measures CUDA allocator peak")
+def test_sparse_attention_decode_does_not_expand_kv_cache() -> None:
+    # 16 query heads share 2 KV heads (8 query groups). Broadcasting the KV cache across the groups would
+    # materialise 8 copies of it for one decode step; batched matmuls must read the cache in place.
+    cfg, _ = make_tiny_configs(
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=64,
+        indexer_head_dim=32,
+        mrope_section=(8, 4, 4),
+        max_position_embeddings=4096,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        layer_types=["full_attention"] * 4,
+    )
+    torch.manual_seed(5)
+    model = Qwen4Model(cfg).to(device="cuda", dtype=torch.float32).eval()
+    engine = Engine(model, max_seq_len=4096)
+    qsa = next(s for s in engine.state.layer_states if isinstance(s, SparseAttentionState))
+    kv_bytes = qsa.k_cache.numel() * qsa.k_cache.element_size() + qsa.v_cache.numel() * qsa.v_cache.element_size()
+    context = torch.randint(0, cfg.vocab_size, (3000,)).tolist()
+    engine.prefill(context)
+    engine.decode_step(1)
+
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    engine.decode_step(2)
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - baseline
+
+    # One KV cache is kv_bytes; an 8x expansion of the used 3k-token prefix would exceed it several times over.
+    assert extra < kv_bytes // 2, f"decode step allocated {extra} extra bytes; KV cache is {kv_bytes}"
 
 
 @pytest.mark.parametrize("device", DEVICES)

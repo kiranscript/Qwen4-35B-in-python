@@ -9,7 +9,6 @@ from typing import overload
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 
 class QuantType(IntEnum):
@@ -39,9 +38,6 @@ QUANT_SPECS: dict[QuantType, QuantSpec] = {
 }
 
 GPU_QUANT_TYPES: frozenset[QuantType] = frozenset({QuantType.Q4_0, QuantType.Q4_1, QuantType.Q8_0, QuantType.Q6_K})
-
-_REF_CHUNK_ELEMS = 32_000_000
-_REF_CHUNK_ROWS = 16_384
 
 
 def quant_type_from_ggml(ggml_type: int | QuantType) -> QuantType:
@@ -184,9 +180,23 @@ class QuantTensor:
         return dequantize_weight(self, dtype=dtype)
 
 
+PAGE_BYTES = 4096
+
+
+def _region_bytes(matrix_bytes: int) -> int:
+    """Room for a matrix that starts anywhere in a page: its pages, plus one more page for the head."""
+    return -(-matrix_bytes // PAGE_BYTES) * PAGE_BYTES + PAGE_BYTES
+
+
 @dataclass(frozen=True)
 class ExpertSlotLayout:
-    """Byte layout for a whole-expert (gate, up, down) slot inside VRAM bank / Staging buffer."""
+    """Byte layout of an **Expert slot**: the gate, up and down matrices as they sit in the GGUF.
+
+    A slot holds three page-aligned regions. A region is the matrix's bytes read from the page that contains the
+    matrix's first byte (``offset - offset % 4096``), so a region gets the matrix at ``head_offset`` bytes in,
+    where ``head_offset = offset % 4096`` is the same for every expert, and for gate, up and down, in a layer.
+    That is what lets ``O_DIRECT`` read straight into a slot with no repacking.
+    """
 
     hidden_size: int
     intermediate_size: int
@@ -224,11 +234,11 @@ class ExpertSlotLayout:
 
     @property
     def up_offset(self) -> int:
-        return self.gate_bytes
+        return _region_bytes(self.gate_bytes)
 
     @property
     def down_offset(self) -> int:
-        return self.gate_bytes + self.up_bytes
+        return self.up_offset + _region_bytes(self.up_bytes)
 
     def down_row_bytes(self, down_quant_type: QuantType) -> int:
         if down_quant_type not in (QuantType.Q4_0, QuantType.Q4_1):
@@ -240,9 +250,20 @@ class ExpertSlotLayout:
     def down_bytes(self, down_quant_type: QuantType) -> int:
         return self.hidden_size * self.down_row_bytes(down_quant_type)
 
+    def matrices(
+        self, slot: torch.Tensor, head_offset: int, down_quant_type: QuantType
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The raw gate, up and down bytes in ``slot``, for a layer with the given head offset."""
+        down_bytes = self.down_bytes(down_quant_type)
+        return (
+            slot[self.gate_offset + head_offset : self.gate_offset + head_offset + self.gate_bytes],
+            slot[self.up_offset + head_offset : self.up_offset + head_offset + self.up_bytes],
+            slot[self.down_offset + head_offset : self.down_offset + head_offset + down_bytes],
+        )
+
     @property
     def slot_bytes(self) -> int:
-        return self.down_offset + self.down_bytes(self.down_max_quant_type)
+        return self.down_offset + _region_bytes(self.down_bytes(self.down_max_quant_type))
 
 
 def pack_expert_slot(
@@ -252,9 +273,15 @@ def pack_expert_slot(
     down_raw: torch.Tensor,
     down_quant_type: QuantType = QuantType.Q4_0,
     *,
+    head_offset: int = 0,
     dst: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack raw ``gate``, ``up``, and ``down`` tensors into one contiguous ``uint8`` Expert slot."""
+    """Pack raw ``gate``, ``up``, and ``down`` tensors into one contiguous ``uint8`` Expert slot.
+
+    Each matrix goes ``head_offset`` bytes into its region, as it would after an ``O_DIRECT`` read from disk.
+    """
+    if not 0 <= head_offset < PAGE_BYTES:
+        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     expected_down_bytes = layout.down_bytes(down_quant_type)
     for name, tensor, expected_bytes in (
         ("gate_raw", gate_raw, layout.gate_bytes),
@@ -275,12 +302,9 @@ def pack_expert_slot(
             )
         slot = dst
 
-    slot[layout.gate_offset : layout.up_offset].copy_(gate_raw.reshape(-1))
-    slot[layout.up_offset : layout.down_offset].copy_(up_raw.reshape(-1))
-    down_end = layout.down_offset + expected_down_bytes
-    slot[layout.down_offset : down_end].copy_(down_raw.reshape(-1))
-    if down_end < layout.slot_bytes:
-        slot[down_end:].zero_()
+    slot.zero_()
+    for region, raw in ((layout.gate_offset, gate_raw), (layout.up_offset, up_raw), (layout.down_offset, down_raw)):
+        slot[region + head_offset : region + head_offset + raw.numel()].copy_(raw.reshape(-1))
     return slot
 
 
@@ -467,68 +491,3 @@ def dequantize_q4_0_rows(
         return deq_t.reshape(*idx_shape_t, int(deq_t.shape[-1]))
 
     raise TypeError(f"Expected numpy.ndarray or torch.Tensor, got {type(table).__name__}.")
-
-
-def ref_quant_linear(
-    x: torch.Tensor,
-    w: QuantTensor,
-    *,
-    out_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """Readable PyTorch dequant reference for ``x @ W^T`` with ``FP32`` accumulation."""
-    if x.shape[-1] != w.in_features:
-        raise ValueError(f"Expected x.shape[-1] == {w.in_features}, got {x.shape[-1]}.")
-    target_dtype = x.dtype if out_dtype is None else out_dtype
-    lead_shape = tuple(int(d) for d in x.shape[:-1])
-    x_2d = x.reshape(-1, w.in_features).to(torch.float32)
-
-    if w.out_features * w.in_features <= _REF_CHUNK_ELEMS:
-        w_f32 = dequantize_weight(w, dtype=torch.float32)
-        out_f32 = F.linear(x_2d, w_f32)
-    else:
-        chunks = [
-            F.linear(
-                x_2d,
-                dequantize_weight(
-                    QuantTensor(
-                        data=w.data[start : min(start + _REF_CHUNK_ROWS, w.out_features)],
-                        quant_type=w.quant_type,
-                        out_features=min(start + _REF_CHUNK_ROWS, w.out_features) - start,
-                        in_features=w.in_features,
-                    ),
-                    dtype=torch.float32,
-                ),
-            )
-            for start in range(0, w.out_features, _REF_CHUNK_ROWS)
-        ]
-        out_f32 = torch.cat(chunks, dim=-1)
-
-    return out_f32.to(target_dtype).reshape(*lead_shape, w.out_features)
-
-
-def ref_moe(
-    x: torch.Tensor,
-    experts: Sequence[tuple[QuantTensor, QuantTensor, QuantTensor]],
-    expert_ids: torch.Tensor,
-    route_weights: torch.Tensor,
-) -> torch.Tensor:
-    """FP32 PyTorch reference for the routed sum. IDs index logical (gate, up, down) triplets."""
-    if expert_ids.shape != route_weights.shape or expert_ids.shape[:-1] != x.shape[:-1]:
-        raise ValueError("Expected one expert ID and route weight per token and route.")
-    if expert_ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Expected integer expert IDs.")
-    if ((expert_ids < 0) | (expert_ids >= len(experts))).any():
-        raise ValueError("Expert ID out of range.")
-    tokens = x.reshape(-1, x.shape[-1])
-    ids = expert_ids.reshape(tokens.size(0), expert_ids.shape[-1])
-    weights = route_weights.reshape_as(ids).float()
-    out = torch.zeros_like(tokens, dtype=torch.float64)
-    for expert_id, (gate, up, down) in enumerate(experts):
-        rows, routes = torch.where(ids == expert_id)
-        if rows.numel():
-            batch = tokens[rows]
-            g = ref_quant_linear(batch, gate, out_dtype=torch.float32)
-            u = ref_quant_linear(batch, up, out_dtype=torch.float32)
-            y = ref_quant_linear(F.silu(g) * u, down, out_dtype=torch.float32)
-            out.index_add_(0, rows, (weights[rows, routes, None] * y).double())
-    return out.float().reshape_as(x)

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+
 
 def _make_fake_llama_cpp_tree(root: Path, *, with_bench: bool = True, with_cuda_libs: bool = True) -> Path:
     (root / "include").mkdir(parents=True, exist_ok=True)
@@ -30,7 +32,7 @@ def _make_fake_llama_cpp_tree(root: Path, *, with_bench: bool = True, with_cuda_
 def test_llama_cpp_discovery_and_llama_logits_compile_safety(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         LLAMA_LOGITS_CPP,
         compile_llama_logits,
         find_llama_cpp_paths,
@@ -110,7 +112,7 @@ out_path.chmod(0o755)
 def test_tier2_parity_gate_near_tie_margin_and_cosine_rules() -> None:
     import numpy as np
 
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         TIER2_PROMPTS,
         ParityGateError,
         compute_logit_parity_metrics,
@@ -179,7 +181,7 @@ def test_tier2_parity_gate_near_tie_margin_and_cosine_rules() -> None:
 def test_tier3_parity_gate_tolerances_and_memory_envelope() -> None:
     import numpy as np
 
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         MEMORY_ENVELOPE_RAM_BYTES,
         MEMORY_ENVELOPE_VRAM_BYTES,
         ParityGateError,
@@ -249,7 +251,7 @@ def test_baseline_commands_and_transparent_oom_refusal_envelope_handling(
     import json
     import sys
 
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         baseline_llama_bench_command,
         detect_magnitude_binary,
         run_baseline_benchmark,
@@ -332,7 +334,7 @@ def test_baseline_commands_and_transparent_oom_refusal_envelope_handling(
 def test_telemetry_aggregation_and_parity_gated_report() -> None:
     import json
 
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         ParityGateError,
         aggregate_telemetry_samples,
         build_benchmark_report,
@@ -427,8 +429,8 @@ def test_telemetry_aggregation_and_parity_gated_report() -> None:
             "pp512_d0": agg,
         },
         ablations={
-            "lfu_prefetch_on": {"warm_tg128_d0": agg},
-            "lru_prefetch_off": {"warm_tg128_d0": agg},
+            "prefetch_on": {"warm_tg128_d0": agg},
+            "prefetch_off": {"warm_tg128_d0": agg},
         },
         baselines={
             "llama-baseline": {"status": "oom", "peak_vram_mib": 4094.0, "peak_rss_mib": 1200.0, "cells": {}},
@@ -457,15 +459,14 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
 ) -> None:
     import json
 
-    from qwen4_ssd.cli import build_parser, main
+    from bench.full_report import build_parser, main
 
     parser = build_parser()
     help_text = parser.format_help()
-    assert "benchmark" in help_text
+    assert "--parity-only" in help_text
 
     args = parser.parse_args(
         [
-            "benchmark",
             "--model",
             str(tmp_path / "m.gguf"),
             "--parity-only",
@@ -485,7 +486,6 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
             "--no-verify",
         ]
     )
-    assert args.command == "benchmark"
     assert args.parity_only is True
     assert args.json is True
     assert args.reps == 2
@@ -496,16 +496,16 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
 
     # Invalid arguments exit 2 without touching model or llama.cpp
     for bad in (
-        ["benchmark", "--reps", "0"],
-        ["benchmark", "--max-context", "0"],
-        ["benchmark", "--vram-cache-mb", "-1"],
-        ["benchmark", "--ram-cache-mb", "nan"],
+        ["--reps", "0"],
+        ["--max-context", "0"],
+        ["--vram-cache-mb", "-1"],
+        ["--ram-cache-mb", "nan"],
     ):
         assert main(bad) == 2
     _ = capsys.readouterr()
 
     # If Tier 2 parity gate fails, timed benchmarks & baselines MUST NOT run.
-    import qwen4_ssd.benchmark as bench_mod
+    import bench.benchmark as bench_mod
 
     timed_called = False
 
@@ -530,7 +530,6 @@ def test_benchmark_cli_help_validation_and_parity_gate_abort(
 
     rc = main(
         [
-            "benchmark",
             "--model",
             str(fake_gguf),
             "--llama-cpp-dir",
@@ -577,7 +576,7 @@ def _write_tiny_benchmark_gguf(path: Path, *, seed: int = 19) -> None:
         hc_lowrank=32,
         num_experts=4,
         num_experts_per_tok=2,
-        moe_intermediate_size=64,
+        moe_intermediate_size=256,  # whole 4 KiB pages per expert matrix
         shared_expert_intermediate_size=64,
         ple_layer_ids=(2,),
         ple_embed_dim=512,
@@ -755,8 +754,8 @@ def test_benchmark_end_to_end_synthetic_gguf_subprocesses(tmp_path: Path, monkey
     import json
     import sys
 
-    from qwen4_ssd.benchmark import TIER2_PROMPTS
-    from qwen4_ssd.cli import main
+    from bench.benchmark import TIER2_PROMPTS
+    from bench.full_report import main
 
     gguf_path = tmp_path / "tiny_full.gguf"
     _write_tiny_benchmark_gguf(gguf_path, seed=19)
@@ -773,7 +772,9 @@ def test_benchmark_end_to_end_synthetic_gguf_subprocesses(tmp_path: Path, monkey
 import argparse, pathlib, struct, sys
 import numpy as np
 import torch
+sys.path.insert(0, {REPO_ROOT!r})
 from qwen4_ssd import Engine, load_gguf
+from tests.eager_reference import eager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model_path")
@@ -790,15 +791,13 @@ prompts = [
 ]
 rows = []
 topk_rows = []
-with load_gguf(
+with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
-    use_io_uring=False,
-    use_triton=False,
     residency=False,
     verify=False,
-) as model:
+)) as model:
     step_layers = []
     if args.topk_out is not None:
         for layer in model.layers:
@@ -859,7 +858,7 @@ print(json.dumps([
     )
     assert len(TIER2_PROMPTS) == 3
 
-    import qwen4_ssd.benchmark as bench_mod
+    import bench.benchmark as bench_mod
 
     assert len(bench_mod.TIER2_HELDOUT_PROMPTS) == 3
     monkeypatch.setattr(bench_mod, "compile_llama_logits", lambda *a, **kw: fake_logits_bin)
@@ -874,13 +873,9 @@ print(json.dumps([
     monkeypatch.setenv("PATH", str(tmp_path / "empty_bin"))
 
     out_dir = tmp_path / "bench_out"
-    cli_bin = Path(sys.executable).parent / "qwen4-ssd"
-    assert cli_bin.exists()
-
     # Test in-process via main() (so monkeypatched fake_logits_bin & tiny_prompts apply)
     rc = main(
         [
-            "benchmark",
             "--model",
             str(gguf_path),
             "--llama-cpp-dir",
@@ -929,7 +924,7 @@ def test_verified_stat_token_and_receipt_behavior(tmp_path: Path, monkeypatch: p
     import hashlib
 
     import qwen4_ssd.loader as loader_mod
-    from qwen4_ssd.benchmark import _create_verified_receipt, _load_verified_stat_token
+    from bench.benchmark import _create_verified_receipt, _load_verified_stat_token
 
     gguf_path = tmp_path / "tiny_verified.gguf"
     _write_tiny_benchmark_gguf(gguf_path, seed=23)
@@ -993,7 +988,7 @@ def test_tier2_diag_worker_paths_and_npz_diff(tmp_path: Path, monkeypatch: pytes
 
     import numpy as np
 
-    from qwen4_ssd.benchmark import _worker_main
+    from bench.benchmark import _worker_main
 
     gguf_path = tmp_path / "tiny_diag.gguf"
     _write_tiny_benchmark_gguf(gguf_path, seed=31)
@@ -1176,8 +1171,7 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
     import numpy as np
     import torch
 
-    from qwen4_ssd import Engine, load_gguf
-    from qwen4_ssd.benchmark import (
+    from bench.benchmark import (
         TIER2_ROUTER_MAX_LOGIT_GAP,
         TIER2_ROUTER_MAX_PROB_GAP,
         TOPK_TRACE_MAGIC,
@@ -1186,6 +1180,7 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
         evaluate_tier2_router_check,
         run_benchmark,
     )
+    from qwen4_ssd import Engine, load_gguf
 
     assert TIER2_ROUTER_MAX_PROB_GAP == pytest.approx(0.0025)
     assert TIER2_ROUTER_MAX_LOGIT_GAP == pytest.approx(0.25)
@@ -1244,8 +1239,6 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
         device="cpu",
         dtype=torch.float32,
         kv_dtype=torch.float32,
-        use_io_uring=False,
-        use_triton=False,
         residency=False,
         verify=False,
     ) as ref_model:
@@ -1366,10 +1359,12 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
     held_fail_bin = tmp_path / "fake_llama_heldout_fail.py"
     held_fail_bin.write_text(
         f"""#!{sys.executable}
-import argparse, pathlib, struct
+import argparse, pathlib, struct, sys
 import numpy as np
 import torch
+sys.path.insert(0, {REPO_ROOT!r})
 from qwen4_ssd import Engine, load_gguf
+from tests.eager_reference import eager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model_path")
@@ -1386,15 +1381,13 @@ prompts = [
 ]
 rows, topk_rows = [], []
 is_heldout = "heldout" in pathlib.Path(args.tokens_path).name
-with load_gguf(
+with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
-    use_io_uring=False,
-    use_triton=False,
     residency=False,
     verify=False,
-) as model:
+)) as model:
     step_layers = []
     if args.topk_out is not None:
         for layer in model.layers:
@@ -1426,7 +1419,7 @@ if args.topk_out is not None:
     )
     held_fail_bin.chmod(0o755)
 
-    import qwen4_ssd.benchmark as bench_mod
+    import bench.benchmark as bench_mod
 
     monkeypatch.setattr(bench_mod, "compile_llama_logits", lambda *a, **kw: held_fail_bin)
     monkeypatch.setattr(
@@ -1464,7 +1457,7 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
 ) -> None:
     import json
 
-    from qwen4_ssd.benchmark import TIER3_REALTEXT_TOKENS, _build_tier3_sequences, _worker_main
+    from bench.benchmark import TIER3_REALTEXT_TOKENS, _build_tier3_sequences, _worker_main
 
     assert len(TIER3_REALTEXT_TOKENS) == 2056
     d0_rt, pre_rt, dec_rt = _build_tier3_sequences(
@@ -1523,8 +1516,6 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
                 "0.5",
                 "--ram-cache-mb",
                 "0.25",
-                "--cache-policy",
-                "lfu",
                 "--out-json",
                 str(clean_json),
                 "--device",
@@ -1554,8 +1545,6 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
             "0.5",
             "--ram-cache-mb",
             "0.25",
-            "--cache-policy",
-            "lfu",
             "--corrupt-cached-slot",
             "--out-json",
             str(corrupt_json),
@@ -1579,7 +1568,7 @@ def test_tier3_corrupt_cached_slot_negative_control_and_realtext_sequences(
 
 
 def test_llama_bench_cells_run_separately_and_keep_finished_cells(tmp_path: Path) -> None:
-    from qwen4_ssd.benchmark import run_llama_bench_cells, tuned_llama_bench_command
+    from bench.benchmark import run_llama_bench_cells, tuned_llama_bench_command
 
     fake = tmp_path / "llama-bench"
     fake.write_text(
@@ -1604,7 +1593,7 @@ print(json.dumps([{{"n_prompt": arg("-p"), "n_gen": arg("-n"), "n_depth": arg("-
 
 
 def test_cgroup_memory_max_reports_the_tightest_ancestor_limit(tmp_path: Path) -> None:
-    from qwen4_ssd.benchmark import cgroup_memory_max_bytes
+    from bench.benchmark import cgroup_memory_max_bytes
 
     leaf = tmp_path / "fs" / "user.slice" / "run.scope"
     leaf.mkdir(parents=True)
@@ -1619,7 +1608,7 @@ def test_cgroup_memory_max_reports_the_tightest_ancestor_limit(tmp_path: Path) -
 
 
 def test_ac_power_online_reads_only_mains_supplies(tmp_path: Path) -> None:
-    from qwen4_ssd.benchmark import ac_power_online
+    from bench.benchmark import ac_power_online
 
     assert ac_power_online(tmp_path) is None
     for name, kind, online in (("BAT1", "Battery", "1"), ("AC1", "Mains", "0")):
@@ -1629,3 +1618,108 @@ def test_ac_power_online_reads_only_mains_supplies(tmp_path: Path) -> None:
     assert ac_power_online(tmp_path) is False
     (tmp_path / "AC1" / "online").write_text("1\n", encoding="utf-8")
     assert ac_power_online(tmp_path) is True
+
+
+def test_benchmark_tier2_replay_and_tier3_workers_work_on_cuda(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import numpy as np
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for CUDA-graph benchmark workers")
+
+    from bench.benchmark import _run_tier2_eval_pass, _worker_main
+    from qwen4_ssd import Engine, load_gguf
+
+    # Strip the pytest CPU oracle wrapper so the test reflects standalone bench subprocesses.
+    graph_decode = getattr(Engine.decode_step, "graph_decode_step", Engine.decode_step)
+    monkeypatch.setattr(Engine, "decode_step", graph_decode)
+
+    gguf_path = tmp_path / "tiny_cuda_bench.gguf"
+    _write_tiny_benchmark_gguf(gguf_path, seed=53)
+    monkeypatch.setenv("QWEN4_BENCH_PREFILL_CHUNK", "4")
+    monkeypatch.setenv("QWEN4_BENCH_TIER3_DECODE_LEN", "4")
+
+    ref_f32 = tmp_path / "ref_cuda.f32"
+    ref_meta = tmp_path / "ref_cuda_meta.json"
+    assert (
+        _worker_main(
+            [
+                "--worker",
+                "tier3-ref",
+                "--model",
+                str(gguf_path),
+                "--max-context",
+                "64",
+                "--tier3-depth",
+                "16",
+                "--out-ref",
+                str(ref_f32),
+                "--out-json",
+                str(ref_meta),
+                "--device",
+                "cuda",
+                "--no-verify",
+            ]
+        )
+        == 0
+    )
+
+    corrupt_json = tmp_path / "corrupt_cuda_t3.json"
+    rc_corrupt = _worker_main(
+        [
+            "--worker",
+            "tier3-check",
+            "--model",
+            str(gguf_path),
+            "--ref-logits",
+            str(ref_f32),
+            "--ref-meta",
+            str(ref_meta),
+            "--max-context",
+            "64",
+            "--vram-cache-mb",
+            "0.5",
+            "--ram-cache-mb",
+            "0.25",
+            "--corrupt-cached-slot",
+            "--out-json",
+            str(corrupt_json),
+            "--device",
+            "cuda",
+            "--no-verify",
+        ]
+    )
+    assert rc_corrupt == 1
+    corrupt_rep = json.loads(corrupt_json.read_text(encoding="utf-8"))
+    assert corrupt_rep["passed"] is False
+    assert corrupt_rep["corrupted_slot"]["vram_slot_id"] >= 0
+
+    prompts = [{"name": "cuda_replay", "tokens": [3, 7, 11, 15, 19, 23]}]
+    save_dir = tmp_path / "tier2_cuda"
+    save_dir.mkdir()
+    with (
+        load_gguf(gguf_path, device="cuda", dtype=torch.float32, max_seq_len=64, verify=False) as model,
+        Engine(model, max_seq_len=64, kv_dtype=torch.float32, vram_cache_mb=0.5, ram_cache_mb=0.25) as engine,
+    ):
+        free_paths, _, _ = _run_tier2_eval_pass(
+            engine, prompts, vocab_size=model.config.vocab_size, prefill_chunk=4, save_dir=save_dir, prefix="free"
+        )
+        forced_topk = np.zeros((6, model.config.num_hidden_layers, model.config.num_experts_per_tok), dtype=np.int32)
+        forced_topk[..., 1] = 1
+        replay_paths, _, total_lt = _run_tier2_eval_pass(
+            engine,
+            prompts,
+            vocab_size=model.config.vocab_size,
+            prefill_chunk=4,
+            save_dir=save_dir,
+            prefix="replay",
+            llama_topk=forced_topk,
+        )
+        assert total_lt == 3 * 6 * model.config.num_hidden_layers
+        free_dec = np.load(free_paths["decode"])
+        replay_dec = np.load(replay_paths["decode"])
+        assert not np.allclose(free_dec, replay_dec, atol=1e-4)

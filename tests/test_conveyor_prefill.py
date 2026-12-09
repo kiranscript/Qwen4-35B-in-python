@@ -10,10 +10,11 @@ import pytest
 import torch
 
 from qwen4_ssd import Engine, Qwen4Config, Qwen4Model, load_gguf
-from qwen4_ssd.io import AsyncReadHandle, ReadRequest, ReadResult, open_block_reader
+from qwen4_ssd.io import ReadRequest, ReadResult, open_block_reader
 from qwen4_ssd.model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, PLETable
-from qwen4_ssd.quant import QuantTensor, QuantType, ref_moe
+from qwen4_ssd.quant import QuantTensor, QuantType
 from qwen4_ssd.residency import ResidencyManager
+from tests.eager_reference import eager, ref_moe
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -155,8 +156,7 @@ def test_cuda_512_chunk_peak_activation_vram_under_150_mib() -> None:
     nb_q6 = cfg.hidden_size // 256
     lm_raw = torch.zeros((cfg.vocab_size, nb_q6 * 210), dtype=torch.uint8, device="cuda")
     model.lm_head = QuantLinear(
-        QuantTensor(lm_raw, QuantType.Q6_K, cfg.vocab_size, cfg.hidden_size),
-        use_triton=True,
+        QuantTensor(lm_raw, QuantType.Q6_K, cfg.vocab_size, cfg.hidden_size)
     )
     for name, param in list(model.named_parameters()):
         if not param.is_meta:
@@ -216,7 +216,6 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=10, top_k=2)
     exp_path = tmp_path / f"conveyor_{device}.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=4242)
-    use_triton = device == "cuda"
 
     gen = torch.Generator(device="cpu").manual_seed(77)
     x = (torch.randn((12, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.4).to(
@@ -252,7 +251,7 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
         nonlocal bytes_read
         bytes_read += nbytes
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         # Default staging_slots >= 16 (double-buffered 8-expert halves on 35B)
         mgr_default = ResidencyManager(cfg, offsets, reader, device=device, vram_cache_mb=0.0, ram_cache_mb=0.0)
         assert mgr_default.staging_slots >= 16
@@ -263,33 +262,32 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             offsets,
             reader,
             device=device,
-            vram_cache_mb=0.5,
-            ram_cache_mb=0.5,
-            cache_policy="lfu",
+            vram_cache_mb=2.0,
+            ram_cache_mb=2.0,
             prefetch=False,
             staging_slots=4,
             stats_callback=record_bytes,
         )
         assert mgr.staging_slots == 4
 
-        async_batches: list[list[int]] = []
+        submitted: list[list[int]] = []
         sync_calls: list[int] = []
-        orig_submit = reader.submit_async
+        orig_submit = reader.submit
         orig_read_batch = reader.read_batch
 
         def spy_read_batch(reqs: Sequence[ReadRequest]) -> list[ReadResult]:
             sync_calls.append(len(reqs))
             return orig_read_batch(reqs)
 
-        def spy_submit(reqs: Sequence[ReadRequest]) -> AsyncReadHandle:
-            async_batches.append([req[0] for req in reqs])
-            return orig_submit(reqs)
+        def spy_submit(reads: Sequence[tuple[int, int, int]]) -> int:
+            submitted.append([read[0] for read in reads])
+            return orig_submit(reads)
 
         monkeypatch.setattr(reader, "read_batch", spy_read_batch)
-        monkeypatch.setattr(reader, "submit_async", spy_submit)
+        monkeypatch.setattr(reader, "submit", spy_submit)
 
-        # 1. Cold prefill: skips 5 idle experts, reads 5 unique experts once each in sorted order, QD <= 8
-        out_cold = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
+        # 1. Cold prefill: skips 5 idle experts, reads 5 unique experts once each in sorted order, straight into slots
+        out_cold = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_cold, expected_out, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (0, 0, 5)
         expected_cold_bytes = sum(
@@ -297,22 +295,24 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             for eid in (1, 3, 5, 7, 8)
         )
         assert bytes_read == expected_cold_bytes
-        assert async_batches and all(1 <= len(b) <= 8 for b in async_batches)
-        assert 1 <= reader.max_inflight_observed <= 8
-        # Sorted expert_id order gives monotonically increasing file offsets across async requests.
-        flat_offsets = [off for batch in async_batches for off in batch]
+        # Three reads (gate, up, down) per expert, at most half the staging slots' experts per chunk.
+        assert submitted and all(len(b) % 3 == 0 and 3 <= len(b) <= 6 for b in submitted)
+        assert sum(len(b) for b in submitted) == 3 * 5
+        assert sync_calls == []  # experts never take the bounce-buffer path
+        # Sorted expert_id order gives monotonically increasing file offsets across submissions.
+        flat_offsets = [off for batch in submitted for off in batch]
         assert flat_offsets == sorted(flat_offsets)
 
         # 2. Warm prefill after reset(): 100% VRAM bank reuse, ZERO NVMe reads
         mgr.reset()
         bytes_read = 0
-        async_batches.clear()
+        submitted.clear()
         sync_calls.clear()
-        out_warm = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
+        out_warm = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_warm, expected_out, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (5, 0, 0)
         assert bytes_read == 0
-        assert async_batches == [] and sync_calls == []
+        assert submitted == [] and sync_calls == []
 
         # 3. RAM-tier reuse when VRAM=0: 1st prefill misses -> RAM tier, 2nd prefill hits RAM tier
         bytes_read = 0
@@ -322,19 +322,19 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
             reader,
             device=device,
             vram_cache_mb=0.0,
-            ram_cache_mb=0.5,
+            ram_cache_mb=2.0,
             prefetch=False,
             staging_slots=4,
             stats_callback=record_bytes,
         )
-        out_ram_1 = mgr_ram.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
+        out_ram_1 = mgr_ram.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_ram_1, expected_out, rtol=0, atol=1e-2)
         assert (mgr_ram.vram_hits, mgr_ram.ram_hits, mgr_ram.nvme_misses) == (0, 0, 5)
         assert bytes_read == expected_cold_bytes
 
         mgr_ram.reset()
         bytes_read = 0
-        out_ram_2 = mgr_ram.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
+        out_ram_2 = mgr_ram.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out_ram_2, expected_out, rtol=0, atol=1e-2)
         assert (mgr_ram.vram_hits, mgr_ram.ram_hits, mgr_ram.nvme_misses) == (0, 5, 0)
         assert bytes_read == 0
@@ -344,20 +344,19 @@ def test_conveyor_prefill_skip_vram_reuse_double_buffered_and_stats(
 def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, device: str) -> None:
     gguf_path = tmp_path / f"conveyor_stats_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=3131, num_experts=8, top_k=2)
-    use_triton = device == "cuda"
     prompt = [5, 5, 5, 5, 17, 17, 17, 17, 5, 17]
 
     with (
         load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=use_triton, verify=False
+            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False
         ) as model,
         Engine(
             model,
             max_seq_len=64,
             kv_dtype=torch.bfloat16,
             residency=True,
-            vram_cache_mb=1.0,
-            ram_cache_mb=1.0,
+            vram_cache_mb=4.0,
+            ram_cache_mb=4.0,
             prefetch=False,
         ) as engine,
     ):
@@ -381,7 +380,26 @@ def test_engine_prefill_stats_account_conveyor_hits_and_bytes(tmp_path: Path, de
         assert st2.nvme_bytes_read < st1.nvme_bytes_read
 
 
-def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, top_k: int = 2) -> Qwen4Config:
+@pytest.mark.parametrize("device", DEVICES)
+def test_prefill_counts_each_expert_by_the_tokens_that_used_it(tmp_path: Path, device: str) -> None:
+    cfg = _make_tiny_residency_config(num_layers=1, num_experts=4, top_k=2)
+    offsets, _ = _build_expert_file(tmp_path / f"counts_{device}.bin", cfg, seed=5)
+    x = torch.randn((5, cfg.hidden_size), generator=torch.Generator().manual_seed(1)).to(device)
+    # Expert 3 serves five tokens, expert 2 serves four, expert 1 serves one: the VRAM bank has room for one.
+    top_k_index = torch.tensor([[1, 3], [3, 2], [3, 2], [3, 2], [3, 2]], device=device)
+    top_k_weights = torch.full(top_k_index.shape, 0.5, device=device)
+    with open_block_reader(tmp_path / f"counts_{device}.bin") as reader:
+        mgr = ResidencyManager(
+            cfg, offsets, reader, device=device, vram_cache_mb=0.15, ram_cache_mb=2.0, prefetch=False
+        )
+        assert mgr.vram_slots == 1
+        mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
+        assert set(mgr.vram_resident) == {(0, 3)}
+
+
+def _make_tiny_residency_config(
+    *, num_layers: int = 4, num_experts: int = 4, top_k: int = 2, moe_intermediate_size: int = 256
+) -> Qwen4Config:
     return Qwen4Config(
         vocab_size=64,
         hidden_size=256,
@@ -406,7 +424,7 @@ def _make_tiny_residency_config(*, num_layers: int = 4, num_experts: int = 4, to
         hc_lowrank=32,
         num_experts=num_experts,
         num_experts_per_tok=top_k,
-        moe_intermediate_size=64,
+        moe_intermediate_size=moe_intermediate_size,
         shared_expert_intermediate_size=64,
     )
 
@@ -463,7 +481,8 @@ def _build_expert_file(
 
 
 def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6, top_k: int = 2) -> Qwen4Config:
-    cfg = _make_tiny_residency_config(num_layers=4, num_experts=num_experts, top_k=top_k)
+    # 256 x 256 keeps every Q4_0/Q4_1 expert matrix a whole number of 4 KiB pages.
+    cfg = _make_tiny_residency_config(num_layers=4, num_experts=num_experts, top_k=top_k, moe_intermediate_size=256)
     cfg.ple_layer_ids = (2,)
     cfg.ple_embed_dim = 512
     cfg.ple_conv_kernel_size = 4
@@ -688,51 +707,49 @@ def _build_tiny_tier3_gguf(path: Path, *, seed: int = 2029, num_experts: int = 6
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("cache_policy", ["lfu", "lru"])
 @pytest.mark.parametrize(
     "cache_caps_mb", [(0.06, 0.06), (0.0, 0.06), (1.0, 1.0)], ids=["tiny_evict", "zero_vram", "full"]
 )
+@pytest.mark.parametrize("chunk_size", [4, 19], ids=["chunks_of_4", "one_chunk"])
 def test_tier3_conveyor_prefill_parity_and_reset(
     tmp_path: Path,
     device: str,
-    cache_policy: str,
     cache_caps_mb: tuple[float, float],
+    chunk_size: int,
 ) -> None:
-    gguf_path = tmp_path / f"tier3_conveyor_{device}_{cache_policy}.gguf"
+    gguf_path = tmp_path / f"tier3_conveyor_{device}.gguf"
     cfg = _build_tiny_tier3_gguf(gguf_path, seed=6060, num_experts=10, top_k=4)
 
-    # Prompt length 19 (non-divisible by chunk_size=4), crosses indexer_budget=8 and PLE EOS boundaries.
+    # Prompt length 19 (non-divisible by chunk_size=chunk_size), crosses indexer_budget=8 and PLE EOS boundaries.
     gen = torch.Generator(device="cpu").manual_seed(909)
     prompt = torch.randint(3, cfg.vocab_size, (19,), generator=gen).tolist()
     prompt[4] = 2
     prompt[12] = 2
     decode_steps = 4
     vram_mb, ram_mb = cache_caps_mb
-    use_triton = device == "cuda"
 
     with (
-        load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False
+        eager(
+            load_gguf(gguf_path, device=device, dtype=torch.float32, max_seq_len=64, verify=False)
         ) as ref_model,
-        Engine(ref_model, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref_engine,
+        Engine(ref_model, max_seq_len=64, kv_dtype=torch.float32, residency=False) as ref_engine,
         load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=use_triton, verify=False
+            gguf_path, device=device, dtype=torch.float32, max_seq_len=64, verify=False
         ) as fast_model,
         Engine(
             fast_model,
             max_seq_len=64,
-            kv_dtype=torch.bfloat16,
+            kv_dtype=torch.float32,
             residency=True,
             vram_cache_mb=vram_mb,
             ram_cache_mb=ram_mb,
-            cache_policy=cache_policy,
             prefetch=False,
         ) as fast_engine,
     ):
         assert fast_engine.residency is not None
         # Uncached token-by-token eager reference
         ref_pre = torch.stack([ref_engine.decode_step(tok) for tok in prompt], dim=0)
-        fast_pre = fast_engine.prefill(prompt, chunk_size=4)
+        fast_pre = fast_engine.prefill(prompt, chunk_size=chunk_size)
 
         ref_logits = [ref_pre]
         fast_logits = [fast_pre]
@@ -756,7 +773,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
 
         # return_last_only=True matches prefill(...) [-1:] and subsequent decode_step outputs + reset determinism
         fast_engine.reset()
-        fast_last = fast_engine.prefill(prompt, chunk_size=4, return_last_only=True)
+        fast_last = fast_engine.prefill(prompt, chunk_size=chunk_size, return_last_only=True)
         assert fast_last.shape == (1, cfg.vocab_size)
         torch.testing.assert_close(fast_last, fast_pre[-1:], rtol=0, atol=1e-2)
         assert int(fast_last[0].argmax().item()) == int(ref_pre[-1].argmax().item())
@@ -772,7 +789,7 @@ def test_tier3_conveyor_prefill_parity_and_reset(
         assert fast_engine.stats().prefill_tokens == 0
         assert fast_engine.stats().vram_hits == 0
         assert fast_engine.stats().nvme_misses == 0
-        replay_pre = fast_engine.prefill(prompt, chunk_size=4)
+        replay_pre = fast_engine.prefill(prompt, chunk_size=chunk_size)
         assert torch.equal(replay_pre.argmax(dim=-1), ref_pre.argmax(dim=-1))
         assert float((replay_pre.float() - ref_pre.float()).abs().max().item()) <= 1e-2
 
@@ -782,7 +799,6 @@ def test_single_buffered_staging_slots_1_fallback(tmp_path: Path, device: str) -
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=1)
     exp_path = tmp_path / f"single_buf_{device}.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=1111)
-    use_triton = device == "cuda"
 
     gen = torch.Generator(device="cpu").manual_seed(22)
     x = (torch.randn((6, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.4).to(
@@ -793,7 +809,7 @@ def test_single_buffered_staging_slots_1_fallback(tmp_path: Path, device: str) -
     ref_l0 = [(g.to(device), u.to(device), d.to(device)) for g, u, d in ref_experts[0]]
     expected = ref_moe(x, ref_l0, top_k_index, top_k_weights).to(x.dtype)
 
-    with open_block_reader(exp_path, use_io_uring=True) as reader:
+    with open_block_reader(exp_path) as reader:
         mgr = ResidencyManager(
             cfg,
             offsets,
@@ -805,7 +821,7 @@ def test_single_buffered_staging_slots_1_fallback(tmp_path: Path, device: str) -
             prefetch=False,
         )
         assert mgr.staging_slots == 1
-        out = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1, use_triton=use_triton)
+        out = mgr.execute_prefill(0, x, top_k_index, top_k_weights, QuantType.Q4_1)
         torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
         assert (mgr.vram_hits, mgr.ram_hits, mgr.nvme_misses) == (0, 0, 4)
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qwen4-ssd"
-version = "0.1.0"
+version = "0.2.0"
 description = "NVMe SSD-streamed Qwen4-35B-A3B inference engine in 4 GiB VRAM + 6 GiB RAM"
 license = "MIT"
 license-files = ["LICENSE"]

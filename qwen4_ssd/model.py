@@ -6,7 +6,6 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Self, cast
 
 import numpy as np
@@ -21,7 +20,6 @@ from .quant import (
     QuantType,
     dequantize_q4_0_rows,
     dequantize_weight,
-    ref_quant_linear,
     row_bytes,
 )
 from .state import DeltaNetState, Qwen4State, SparseAttentionState
@@ -60,10 +58,9 @@ def _triton_quant_linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dt
 class QuantLinear(nn.Module):
     """Linear projection backed by a ``QuantTensor`` (``Q4_0``, ``Q4_1``, ``Q8_0``, or ``Q6_K``)."""
 
-    def __init__(self, weight: QuantTensor, *, use_triton: bool = True) -> None:
+    def __init__(self, weight: QuantTensor) -> None:
         super().__init__()
         self.weight = weight
-        self.use_triton = use_triton
         self.in_features = weight.in_features
         self.out_features = weight.out_features
 
@@ -81,9 +78,7 @@ class QuantLinear(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and self.use_triton:
-            return _triton_quant_linear(x, self.weight, out_dtype=x.dtype)
-        return ref_quant_linear(x, self.weight, out_dtype=x.dtype)
+        return _triton_quant_linear(x, self.weight, out_dtype=x.dtype)
 
 
 class CPUTokenEmbedding(nn.Module):
@@ -600,7 +595,6 @@ class GatedDeltaNet(nn.Module):
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.v_per_k = config.linear_v_per_k
         self.ssm_out_gguf_v_order = ssm_out_gguf_v_order
-        self.use_triton = True
 
         self.in_proj_qkv = nn.Linear(config.hidden_size, self.conv_dim, bias=False)
         self.in_proj_z = nn.Linear(config.hidden_size, self.value_dim, bias=False)
@@ -618,6 +612,21 @@ class GatedDeltaNet(nn.Module):
         self.ssm_a = nn.Parameter(-torch.ones(self.num_v_heads))
         self.norm = RMSNormGated(self.head_v_dim, eps=config.rms_norm_eps, activation=config.output_gate_type)
         self.out_proj = nn.Linear(self.value_dim, config.hidden_size, bias=False)
+
+    @staticmethod
+    def _scan(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gated delta rule over the chunk. Returns ``(core_out, new_recurrent_state)``."""
+        from .kernels import triton_deltanet_scan
+
+        recurrent = recurrent_state.float().contiguous()
+        return triton_deltanet_scan(q, k, v, g, beta, recurrent), recurrent
 
     def forward(self, hidden_states: torch.Tensor, state: DeltaNetState) -> torch.Tensor:
         seq_len = int(hidden_states.shape[0])
@@ -654,21 +663,7 @@ class GatedDeltaNet(nn.Module):
         k_f = _l2_norm(k.float(), eps=1e-6)
         v_f = v.float()
 
-        if q_f.is_cuda and self.use_triton:
-            from .kernels import triton_deltanet_scan
-
-            recurrent = state.recurrent_state.float().contiguous()
-            core_out = triton_deltanet_scan(q_f, k_f, v_f, g, beta, recurrent)
-        else:
-            recurrent = state.recurrent_state
-            core_out = torch.empty_like(v_f)
-            for t in range(seq_len):
-                q_t, k_t, v_t = q_f[t], k_f[t], v_f[t]
-                recurrent = recurrent * g[t].exp().unsqueeze(-1).unsqueeze(-1)
-                kv_mem = (recurrent * k_t.unsqueeze(-1)).sum(dim=-2)
-                delta = (v_t - kv_mem) * beta[t].unsqueeze(-1)
-                recurrent = recurrent + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-                core_out[t] = (recurrent * q_t.unsqueeze(-1)).sum(dim=-2)
+        core_out, recurrent = self._scan(q_f, k_f, v_f, g, beta, state.recurrent_state)
         state.recurrent_state.copy_(recurrent)
 
         normed = self.norm(
@@ -786,6 +781,67 @@ class QSAIndexer(nn.Module):
         return mask[:, :total_len]
 
 
+    def decode(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        state: SparseAttentionState,
+        position: torch.Tensor,
+        max_len: int,
+    ) -> torch.Tensor:
+        """One token's causal mask over ``max_len`` cache positions, with fixed shapes so a CUDA graph can record it.
+
+        The token's position is a tensor, not a Python int: the tail buffer and the compressed key are written at
+        indices computed from it, groups that are not complete yet are masked by position, and the top-k always runs
+        over every group slot. Same selection as ``forward`` for a single token.
+        """
+        ratio = self.compress_ratio
+        device = hidden_states.device
+        num_slots = state.compressed_k_cache.shape[0]
+
+        q_idx = self.q_layernorm(self.q_proj(hidden_states).view(1, self.num_heads, self.head_dim))
+        q_idx = apply_rotary_pos_emb(q_idx, cos, sin, unsqueeze_dim=1)
+        k_raw = self.k_proj(hidden_states)
+
+        tail_slot = position % ratio
+        state.tail_k.index_copy_(0, tail_slot, k_raw.to(state.tail_k.dtype))
+        state.tail_cos.index_copy_(0, tail_slot, cos.to(state.tail_cos.dtype))
+        state.tail_sin.index_copy_(0, tail_slot, sin.to(state.tail_sin.dtype))
+
+        complete_groups = (position + 1) // ratio
+        offsets = torch.arange(ratio, device=device, dtype=torch.long)
+        mask = torch.zeros((1, max_len + 1), dtype=torch.bool, device=device)
+
+        if num_slots > 0:
+            # The group this token closes is stored; for any other token the slot is rewritten with its own contents.
+            k_mean = state.tail_k.to(k_raw.dtype).float().mean(dim=0, keepdim=True).to(k_raw.dtype)
+            k_rot = apply_rotary_pos_emb(
+                self.k_layernorm(k_mean), state.tail_cos[:1].to(cos.dtype), state.tail_sin[:1].to(sin.dtype)
+            )
+            slot = (position // ratio).clamp(max=num_slots - 1)
+            closes_group = (position + 1) % ratio == 0
+            new_row = torch.where(
+                closes_group[:, None], k_rot.to(state.compressed_k_cache.dtype), state.compressed_k_cache[slot]
+            )
+            state.compressed_k_cache.index_copy_(0, slot, new_row)
+
+            scores = torch.matmul(q_idx.float(), state.compressed_k_cache.float().transpose(-1, -2)).relu().sum(dim=-2)
+            scores = scores * (1.0 / math.sqrt(self.head_dim))
+            group_ids = torch.arange(num_slots, device=device, dtype=torch.long)
+            scores = scores.masked_fill(group_ids.unsqueeze(0) >= complete_groups.unsqueeze(1), float("-inf"))
+            top_scores, top_groups = torch.topk(scores, min(self.group_budget, num_slots), dim=-1)
+            top_groups = top_groups.masked_fill(top_scores == float("-inf"), -1)
+            selected = (top_groups.unsqueeze(-1) * ratio + offsets).flatten(-2).clamp_min(-1)
+            mask.scatter_(1, torch.where(selected >= 0, selected, max_len), True)
+
+        if ratio > 1:
+            tail_tokens = complete_groups.unsqueeze(-1) * ratio + offsets[:-1]
+            tail_tokens = tail_tokens.masked_fill(tail_tokens >= (position + 1).unsqueeze(-1), -1)
+            mask.scatter_(1, torch.where(tail_tokens >= 0, tail_tokens, max_len), True)
+        return mask[:, :max_len]
+
+
 class SparseAttention(nn.Module):
     """Qwen Sparse Attention (QSA) with interleaved Q/gate projection, QK norm, and output sigmoid gate."""
 
@@ -837,9 +893,10 @@ class SparseAttention(nn.Module):
 
         mask = self.indexer(hidden_states, cos, sin, state, past_len)
 
+        # Query groups sharing a KV head are folded into the row dimension, so batched matmuls read the KV cache
+        # in place instead of broadcasting a copy of it per query group.
         q_grouped = q.view(self.num_kv_heads, self.num_kv_groups, seq_len, self.head_dim)
-        k_exp_t = k_all.unsqueeze(1).transpose(-2, -1)
-        v_exp = v_all.unsqueeze(1)
+        k_t = k_all.transpose(-2, -1)
 
         max_attn_elems = 2 * 1024 * 1024
         q_chunk = (
@@ -857,15 +914,22 @@ class SparseAttention(nn.Module):
         in_grad = torch.is_grad_enabled()
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(q0 + q_chunk, seq_len)
-            attn_weights = torch.matmul(q_grouped[:, :, q0:q1, :], k_exp_t) * self.scaling
-            m_slice = ~mask[q0:q1].view(1, 1, q1 - q0, total_len)
+            tile_len = q1 - q0
+            q_rows = q_grouped[:, :, q0:q1, :].reshape(self.num_kv_heads, self.num_kv_groups * tile_len, self.head_dim)
+            attn_weights = torch.bmm(q_rows, k_t).view(self.num_kv_heads, self.num_kv_groups, tile_len, total_len)
+            attn_weights = attn_weights * self.scaling
+            m_slice = ~mask[q0:q1].view(1, 1, tile_len, total_len)
             if in_grad:
                 attn_weights = attn_weights.masked_fill(m_slice, float("-inf"))
             else:
                 attn_weights.masked_fill_(m_slice, float("-inf"))
             attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
             del attn_weights, m_slice
-            tile_out = torch.matmul(attn_probs, v_exp).reshape(self.num_heads, q1 - q0, self.head_dim).transpose(0, 1)
+            tile_out = (
+                torch.bmm(attn_probs.view(self.num_kv_heads, self.num_kv_groups * tile_len, total_len), v_all)
+                .reshape(self.num_heads, tile_len, self.head_dim)
+                .transpose(0, 1)
+            )
             del attn_probs
             if attn_out is not None:
                 attn_out[q0:q1].copy_(tile_out)
@@ -877,6 +941,45 @@ class SparseAttention(nn.Module):
         final_out = attn_out if attn_out is not None else single_out
         assert final_out is not None
         out_flat = final_out.reshape(seq_len, self.num_heads * self.head_dim) * torch.sigmoid(gate)
+        return self.o_proj(out_flat)
+
+
+    def decode(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        state: SparseAttentionState,
+        position: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attend one token over the whole KV cache with fixed shapes, so a CUDA graph can record and replay it.
+
+        Keys and values are written at the position index, and cache slots past the token are masked out by the
+        indexer, so nothing here depends on the Python value of the position.
+        """
+        max_len = int(state.k_cache.shape[1])
+        q_states, gate = torch.chunk(
+            self.q_proj(hidden_states).view(1, self.num_heads, self.head_dim * 2), 2, dim=-1
+        )
+        gate = gate.reshape(1, self.num_heads * self.head_dim)
+        q = self.q_norm(q_states).transpose(0, 1)
+        k = self.k_norm(self.k_proj(hidden_states).view(1, self.num_kv_heads, self.head_dim)).transpose(0, 1)
+        v = self.v_proj(hidden_states).view(1, self.num_kv_heads, self.head_dim).transpose(0, 1)
+        q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=0)
+        k = apply_rotary_pos_emb(k, cos, sin, unsqueeze_dim=0)
+
+        state.k_cache.index_copy_(1, position, k.to(state.k_cache.dtype))
+        state.v_cache.index_copy_(1, position, v.to(state.v_cache.dtype))
+        mask = self.indexer.decode(hidden_states, cos, sin, state, position, max_len)
+
+        attn_weights = torch.bmm(
+            q.view(self.num_kv_heads, self.num_kv_groups, self.head_dim),
+            state.k_cache.to(q.dtype).transpose(-2, -1),
+        )
+        attn_weights = (attn_weights * self.scaling).masked_fill(~mask.view(1, 1, max_len), float("-inf"))
+        attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+        attn_out = torch.bmm(attn_probs, state.v_cache.to(q.dtype)).reshape(self.num_heads, 1, self.head_dim)
+        out_flat = attn_out.transpose(0, 1).reshape(1, self.num_heads * self.head_dim) * torch.sigmoid(gate)
         return self.o_proj(out_flat)
 
 
@@ -899,7 +1002,6 @@ class MoEExperts(nn.Module):
         )
         self._reader: BlockReader | None = None
         self._expert_offsets: list[ExpertOffset] = []
-        self._use_triton = True
         self._scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
         self._stats_callback: Callable[[int, float], None] | None = None
 
@@ -908,7 +1010,6 @@ class MoEExperts(nn.Module):
         reader: BlockReader,
         expert_offsets: Sequence[ExpertOffset],
         *,
-        use_triton: bool = True,
         scratch: dict[tuple[str, int, bool], torch.Tensor] | None = None,
         stats_callback: Callable[[int, float], None] | None = None,
     ) -> None:
@@ -919,9 +1020,12 @@ class MoEExperts(nn.Module):
         self.register_parameter("down_proj", None)
         self._reader = reader
         self._expert_offsets = list(expert_offsets)
-        self._use_triton = use_triton
         self._scratch = {} if scratch is None else scratch
         self._stats_callback = stats_callback
+
+    @staticmethod
+    def _linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        return _triton_quant_linear(x, w, out_dtype=out_dtype)
 
     def _scratch_buf(self, slot: str, nbytes: int, pin: bool) -> torch.Tensor:
         key = (slot, nbytes, pin)
@@ -941,7 +1045,6 @@ class MoEExperts(nn.Module):
             out = torch.zeros_like(hidden_states, dtype=torch.float64)
             dev = hidden_states.device
             pin = dev.type == "cuda"
-            linear_fn = _triton_quant_linear if (pin and self._use_triton) else ref_quant_linear
             for expert_idx in top_k_index.unique().tolist():
                 loc = self._expert_offsets[expert_idx]
                 gate_buf = self._scratch_buf("gate", loc.gate_bytes, pin)
@@ -972,9 +1075,9 @@ class MoEExperts(nn.Module):
 
                 token_idx, slot_idx = torch.where(top_k_index == expert_idx)
                 x_e = hidden_states[token_idx]
-                g = linear_fn(x_e, gate_qt, out_dtype=torch.float32)
-                u = linear_fn(x_e, up_qt, out_dtype=torch.float32)
-                expert_out = linear_fn(F.silu(g) * u, down_qt, out_dtype=torch.float32)
+                g = self._linear(x_e, gate_qt, out_dtype=torch.float32)
+                u = self._linear(x_e, up_qt, out_dtype=torch.float32)
+                expert_out = self._linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
                 weighted = expert_out * top_k_weights[token_idx, slot_idx, None].float()
                 out.index_add_(0, token_idx, weighted.double())
                 del gate_qt, up_qt, down_qt
@@ -1025,6 +1128,14 @@ class MoEBlock(nn.Module):
             top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True)
         return top_weights.to(router_logits.dtype), top_indices
 
+    def add_shared_expert(self, hidden_states: torch.Tensor, routed_out: torch.Tensor) -> torch.Tensor:
+        """Add the gated shared expert's output to the routed experts' sum."""
+        shared_out = self.shared_expert(hidden_states)
+        shared_gate = torch.sigmoid(
+            self.shared_expert_gate(hidden_states.to(_linear_dtype(self.shared_expert_gate, hidden_states.dtype)))
+        )
+        return routed_out + (shared_gate * shared_out).to(hidden_states.dtype)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1040,31 +1151,10 @@ class MoEBlock(nn.Module):
                 if self.experts._expert_offsets
                 else residency.expert_offsets[(layer_idx, 0)].down_quant_type
             )
-            if hidden_states.shape[0] == 1:
-                routed_out = residency.execute_decode(
-                    layer_idx,
-                    hidden_states,
-                    top_indices,
-                    top_weights,
-                    down_qt,
-                    use_triton=self.experts._use_triton,
-                )
-            else:
-                routed_out = residency.execute_prefill(
-                    layer_idx,
-                    hidden_states,
-                    top_indices,
-                    top_weights,
-                    down_qt,
-                    use_triton=self.experts._use_triton,
-                )
+            routed_out = residency.execute_prefill(layer_idx, hidden_states, top_indices, top_weights, down_qt)
         else:
             routed_out = self.experts(hidden_states, top_indices, top_weights)
-        shared_out = self.shared_expert(hidden_states)
-        shared_gate = torch.sigmoid(
-            self.shared_expert_gate(hidden_states.to(_linear_dtype(self.shared_expert_gate, hidden_states.dtype)))
-        )
-        return routed_out + (shared_gate * shared_out).to(hidden_states.dtype)
+        return self.add_shared_expert(hidden_states, routed_out)
 
 
 class PLELayer(nn.Module):
@@ -1143,19 +1233,18 @@ class DecoderLayer(nn.Module):
         self.mlp_hyper_connection = HyperConnection(config, use_combine=True)
         self.mlp = MoEBlock(config)
 
-    def forward(
+    def before_experts(
         self,
         hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
         state: DeltaNetState | SparseAttentionState,
-        past_len: int,
+        attend: Callable[[SparseAttention, torch.Tensor], torch.Tensor],
         ple_embedding: torch.Tensor | None = None,
-        *,
-        layer_idx: int | None = None,
-        residency: ResidencyManager | None = None,
-        prefetch_fn: Callable[[torch.Tensor], None] | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run PLE and the attention half of the layer.
+
+        Returns the hidden states after attention plus the routed experts' input and the MLP Hyper-connection inject.
+        ``attend`` runs this layer's Sparse-attention module: prompt processing and decoding differ only there.
+        """
         if self.ple is not None:
             if ple_embedding is None or not isinstance(state, DeltaNetState) or state.ple_conv_state is None:
                 raise ValueError("PLE layer requires ple_embedding and DeltaNetState.ple_conv_state.")
@@ -1167,15 +1256,32 @@ class DecoderLayer(nn.Module):
         if isinstance(state, DeltaNetState):
             attn_out = self.linear_attn(attn_in, state)
         else:
-            attn_out = self.self_attn(attn_in, cos, sin, state, past_len)
+            attn_out = attend(self.self_attn, attn_in)
         hidden_states = self.attn_hyper_connection.combine(hidden_states, attn_out, attn_inject)
-
-        if prefetch_fn is not None:
-            prefetch_fn(hidden_states)
 
         mlp_hc = self.mlp_hyper_connection(hidden_states)
         assert isinstance(mlp_hc, tuple)
         mlp_in, mlp_inject = mlp_hc
+        return hidden_states, mlp_in, mlp_inject
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        state: DeltaNetState | SparseAttentionState,
+        past_len: int,
+        ple_embedding: torch.Tensor | None = None,
+        *,
+        layer_idx: int | None = None,
+        residency: ResidencyManager | None = None,
+    ) -> torch.Tensor:
+        hidden_states, mlp_in, mlp_inject = self.before_experts(
+            hidden_states,
+            state,
+            lambda attention, x: attention(x, cos, sin, cast(SparseAttentionState, state), past_len),
+            ple_embedding,
+        )
         mlp_out = self.mlp(mlp_in, residency=residency, layer_idx=layer_idx)
         return self.mlp_hyper_connection.combine(hidden_states, mlp_out, mlp_inject)
 
@@ -1196,6 +1302,8 @@ class Qwen4Model(nn.Module):
             for ple_idx, layer_idx in enumerate(config.ple_layer_indices)
         }
         self.expert_offsets: dict[tuple[int, int], ExpertOffset] = {}
+        # Per layer: file offset of its routed expert matrices modulo 4 KiB (shared by every expert).
+        self.expert_head_offsets: dict[int, int] = {}
         self._block_readers: list[BlockReader] = []
         self._from_gguf = False
         self._default_residency = True
@@ -1250,19 +1358,6 @@ class Qwen4Model(nn.Module):
         if layer_idx not in self.ple_tables:
             raise ValueError(f"Layer {layer_idx} is not a configured PLE layer: {sorted(self.ple_tables)}.")
         self.ple_tables[layer_idx].set_weight(weight)
-
-    def _schedule_lookahead(
-        self,
-        next_layer_idx: int,
-        residency: ResidencyManager,
-        post_attn_hidden: torch.Tensor,
-    ) -> None:
-        next_layer = cast(DecoderLayer, self.layers[next_layer_idx])
-        mlp_hc = next_layer.mlp_hyper_connection(post_attn_hidden)
-        assert isinstance(mlp_hc, tuple)
-        next_mlp_in, _ = mlp_hc
-        _, pred_indices = next_layer.mlp.route(next_mlp_in)
-        residency.schedule_prefetch(next_layer_idx, pred_indices[0])
 
     def _eval_lm_head(self, reduced: torch.Tensor, *, offload_to_cpu: bool = False) -> torch.Tensor:
         rows = int(reduced.shape[0])
@@ -1329,13 +1424,7 @@ class Qwen4Model(nn.Module):
         cos, sin = self.rotary_emb(position_ids, dtype=x.dtype)
 
         hidden_states = x.repeat(1, self.config.hc_count)
-        num_layers = len(self.layers)
         for layer_idx, layer in enumerate(self.layers):
-            prefetch_fn = (
-                partial(self._schedule_lookahead, layer_idx + 1, residency)
-                if (seq_len == 1 and residency is not None and residency.prefetch and layer_idx + 1 < num_layers)
-                else None
-            )
             hidden_states = layer(
                 hidden_states,
                 cos,
@@ -1345,7 +1434,6 @@ class Qwen4Model(nn.Module):
                 ple_embedding=ple_map.get(layer_idx),
                 layer_idx=layer_idx,
                 residency=residency,
-                prefetch_fn=prefetch_fn,
             )
         reduced = self.hyper_connection_mixer(hidden_states)
         assert isinstance(reduced, torch.Tensor)

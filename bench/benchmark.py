@@ -30,12 +30,40 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from .loader import PINNED_Q4_0_GGUF, resolve_gguf_path
-from .residency import cgroup_memory_max_bytes
+from bench.power import ac_power_online
+from qwen4_ssd.loader import PINNED_Q4_0_GGUF, resolve_gguf_path
+from qwen4_ssd.residency import cgroup_memory_max_bytes
+
+
+def _with_reference(load: Any, use_triton: bool, *args: Any, **kwargs: Any) -> Any:
+    """Load a model, swapping in the eager PyTorch reference from the tests unless Triton can run it.
+
+    The package only ships Triton kernels. The oracle lives in ``tests/eager_reference.py`` (ADR-0008), so the PyTorch
+    reference modes (and CPU runs of the synthetic-GGUF tests) need a repo checkout.
+    """
+    model = load(*args, **kwargs)
+    if use_triton and str(kwargs.get("device", "cpu")).split(":")[0] == "cuda":
+        return model
+    try:
+        from tests.eager_reference import eager
+    except ImportError as exc:  # pragma: no cover - only outside a repo checkout
+        raise RuntimeError("The eager PyTorch reference lives in tests/; run from a repo checkout.") from exc
+    return eager(model)
+
+
+def _decode_eagerly(model: Any) -> None:
+    """Make engines on ``model`` decode through the eager path instead of replaying CUDA graphs (tests/ only)."""
+    try:
+        from tests.eager_reference import install_decode_oracle
+    except ImportError as exc:  # pragma: no cover - only outside a repo checkout
+        raise RuntimeError("Eager decoding lives in tests/; run from a repo checkout.") from exc
+    install_decode_oracle()
+    model._eager_reference = True
+
 
 if TYPE_CHECKING:
-    from .engine import Engine, EngineStats
-    from .state import Qwen4State
+    from qwen4_ssd.engine import Engine, EngineStats
+    from qwen4_ssd.state import Qwen4State
 
 DEFAULT_LLAMA_CPP_DIR = Path("~/opt/llama.cpp")
 MEMORY_ENVELOPE_VRAM_BYTES = 4 * 1024**3
@@ -1451,18 +1479,6 @@ def _drop_page_cache(path: Path) -> None:
         os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def ac_power_online(power_root: Path = Path("/sys/class/power_supply")) -> bool | None:
-    """Return whether mains power is connected, or ``None`` when the host exposes no mains supply."""
-    states: list[bool] = []
-    for supply in power_root.glob("*"):
-        try:
-            if (supply / "type").read_text(encoding="utf-8").strip() == "Mains":
-                states.append((supply / "online").read_text(encoding="utf-8").strip() == "1")
-        except OSError:
-            continue
-    return any(states) if states else None
-
-
 def run_llama_bench_cells(
     name: str,
     command: Sequence[str],
@@ -1727,7 +1743,7 @@ def format_benchmark_report(report: Mapping[str, Any]) -> str:
     power_text = "BATTERY (timings understate speed)" if False in power else "mains" if True in power else "unknown"
 
     lines = [
-        f"qwen4-ssd benchmark ({report.get('model', {}).get('path', 'unknown')})",
+        f"qwen4-ssd bench report ({report.get('model', {}).get('path', 'unknown')})",
         f"Host memory cap (cgroup memory.max, all engines): {cap_text}",
         f"Power: {power_text}",
         "",
@@ -1928,7 +1944,7 @@ def _build_tier3_sequences(
 
 
 def _snapshot_state_cpu(state: Qwen4State) -> dict[str, Any]:
-    from .state import DeltaNetState
+    from qwen4_ssd.state import DeltaNetState
 
     layer_snaps: list[dict[str, Any]] = []
     for layer_state in state.layer_states:
@@ -1967,7 +1983,7 @@ def _snapshot_state_cpu(state: Qwen4State) -> dict[str, Any]:
 
 
 def _restore_state_from_cpu(state: Qwen4State, snapshot: Mapping[str, Any]) -> None:
-    from .state import DeltaNetState
+    from qwen4_ssd.state import DeltaNetState
 
     state.seq_len = int(snapshot["seq_len"])
     state.position.fill_(state.seq_len)
@@ -1991,7 +2007,7 @@ def _restore_state_from_cpu(state: Qwen4State, snapshot: Mapping[str, Any]) -> N
 
 
 def _reset_sequence_preserving_cache(engine: Engine, snapshot: Mapping[str, Any]) -> None:
-    from .engine import EngineStats
+    from qwen4_ssd.engine import EngineStats
 
     _restore_state_from_cpu(engine.state, snapshot)
     if engine.residency is not None:
@@ -2111,7 +2127,7 @@ def _run_tier2_eval_pass(
     import torch
     import torch.nn.functional as F
 
-    from .model import MoEBlock, _linear_dtype
+    from qwen4_ssd.model import MoEBlock, _linear_dtype
 
     model = engine.model
     disagreements: list[dict[str, Any]] = []
@@ -2120,8 +2136,11 @@ def _run_tier2_eval_pass(
     p_box = [0]
     offset_box = [0]
     orig_forwards: list[tuple[MoEBlock, Any]] = []
+    had_eager_attr = hasattr(model, "_eager_reference")
+    prev_eager = getattr(model, "_eager_reference", False)
 
     if llama_topk is not None:
+        _decode_eagerly(model)  # recorded CUDA graphs bypass mlp.forward, so forced replay needs eager decode
         for l_idx, layer in enumerate(model.layers):
             mlp = cast(MoEBlock, layer.mlp)
             orig_fwd = mlp.forward
@@ -2230,6 +2249,11 @@ def _run_tier2_eval_pass(
     finally:
         for mlp, orig_fwd in orig_forwards:
             mlp.forward = orig_fwd  # type: ignore[method-assign]
+        if llama_topk is not None:
+            if had_eager_attr:
+                model._eager_reference = prev_eager
+            elif hasattr(model, "_eager_reference"):
+                delattr(model, "_eager_reference")
 
     return npy_paths, disagreements, counts[0]
 
@@ -2237,8 +2261,8 @@ def _run_tier2_eval_pass(
 def _worker_tier2(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -2254,13 +2278,14 @@ def _worker_tier2(args: argparse.Namespace) -> int:
     raw_out = Path(args.raw_out_json) if getattr(args, "raw_out_json", None) else (save_dir / "tier2_raw.json")
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2272,7 +2297,6 @@ def _worker_tier2(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy="lfu",
             prefetch=True,
         ) as engine,
     ):
@@ -2563,8 +2587,8 @@ def _attach_layer_trace_hooks(
 def _worker_tier2_diag(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     prompts: list[dict[str, Any]] = json.loads(Path(args.prompts_json).read_text(encoding="utf-8"))
     ref_raw = Path(args.ref_logits).read_bytes()
@@ -2609,12 +2633,13 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
     prompt_reports: list[dict[str, Any]] = []
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            use_triton,
             args.model,
             device=device,
             dtype=diag_dtype,
             max_seq_len=args.max_context,
-            use_triton=use_triton,
             residency=residency,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2626,10 +2651,11 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
             residency=residency,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
+        if not residency or trace_layers:
+            _decode_eagerly(model)
         vocab_size = model.config.vocab_size
         expected_bytes = total_tokens * vocab_size * 4
         if len(ref_raw) != expected_bytes:
@@ -2880,9 +2906,9 @@ def _run_tier3_sequence(
 def _worker_tier3_ref(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
-    from .model import MoEBlock
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
+    from qwen4_ssd.model import MoEBlock
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
@@ -2894,13 +2920,14 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
     verified_token = _load_verified_stat_token(args)
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            use_triton_ref,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=use_triton_ref,
             residency=False,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2908,6 +2935,7 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
         ) as model,
         Engine(model, max_seq_len=args.max_context, kv_dtype=torch.float32, residency=False) as engine,
     ):
+        _decode_eagerly(model)
         d0_tokens, d_long_prefix, d_long_decode = _build_tier3_sequences(
             model.config.vocab_size,
             model.config.eos_token_id,
@@ -2975,9 +3003,9 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
 
-    from .engine import Engine
-    from .loader import load_gguf
-    from .model import MoEBlock, _linear_dtype
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
+    from qwen4_ssd.model import MoEBlock, _linear_dtype
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     meta = json.loads(Path(args.ref_meta).read_text(encoding="utf-8"))
@@ -3004,13 +3032,14 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     corrupted_slot_info: dict[str, Any] | None = None
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -3022,12 +3051,12 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
         orig_forwards: list[tuple[MoEBlock, Any]] = []
         if ref_topk is not None:
+            _decode_eagerly(model)  # a recorded graph cannot take forced expert choices
             if ref_topk.shape[1] != model.config.num_hidden_layers:
                 raise RuntimeError(
                     f"Tier 3 ref_topk layers mismatch: expected {model.config.num_hidden_layers}, "
@@ -3115,47 +3144,51 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
 
                 cast(Any, mlp).forward = _replay_fwd
 
-        orig_exec_dec = None
+        patched_methods: list[tuple[str, Any]] = []
         res_mgr = engine.residency
         if corrupt_slot and res_mgr is not None:
-            orig_exec_dec = res_mgr.execute_decode
             did_corrupt = [False]
 
-            def _corrupting_exec_dec(
-                layer_idx: int,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-                down_quant_type: Any,
-                *,
-                use_triton: bool = True,
-            ) -> torch.Tensor:
+            def _corrupt_one_hit(layer_idx: int, expert_ids: Sequence[int]) -> None:
                 nonlocal corrupted_slot_info
-                assert orig_exec_dec is not None and res_mgr is not None
-                if not did_corrupt[0]:
-                    for eid in top_k_index[0].tolist():
-                        slot_id = res_mgr._vram_pool.slots.get((layer_idx, int(eid)))
-                        if slot_id is not None:
-                            # Flip quantized payload nibbles in an active slot (keeps FP16 scales finite).
-                            res_mgr.vram_bank[slot_id, 2:18] ^= 0x55
-                            res_mgr.vram_bank[slot_id, 20:36] ^= 0x55
-                            did_corrupt[0] = True
-                            corrupted_slot_info = {
-                                "layer_idx": int(layer_idx),
-                                "expert_id": int(eid),
-                                "vram_slot_id": int(slot_id),
-                            }
-                            break
-                return orig_exec_dec(
-                    layer_idx,
-                    hidden_states,
-                    top_k_index,
-                    top_k_weights,
-                    down_quant_type,
-                    use_triton=use_triton,
-                )
+                assert res_mgr is not None
+                for eid in expert_ids:
+                    slot_id = res_mgr.vram_resident.get((layer_idx, int(eid)))
+                    if slot_id is not None:
+                        # Flip quantized payload nibbles in the first gate blocks of an active slot (keeps FP16
+                        # scales finite). The gate matrix starts head_offset bytes into the slot.
+                        head = res_mgr.head_offsets[layer_idx]
+                        res_mgr.vram_bank[slot_id, head + 2 : head + 18] ^= 0x55
+                        res_mgr.vram_bank[slot_id, head + 20 : head + 36] ^= 0x55
+                        did_corrupt[0] = True
+                        corrupted_slot_info = {
+                            "layer_idx": int(layer_idx),
+                            "expert_id": int(eid),
+                            "vram_slot_id": int(slot_id),
+                        }
+                        return
 
-            cast(Any, res_mgr).execute_decode = _corrupting_exec_dec
+            orig_resolve = res_mgr.resolve_decode
+            orig_prefill = res_mgr.execute_prefill
+
+            # Decoding picks slots in resolve_decode (graphs), or runs a one-token execute_prefill (the eager oracle).
+            def _corrupting_resolve(
+                layer_idx: int, expert_ids: Sequence[int], predicted_next: Any = None
+            ) -> list[int]:
+                if not did_corrupt[0]:
+                    _corrupt_one_hit(layer_idx, expert_ids)
+                return orig_resolve(layer_idx, expert_ids, predicted_next)
+
+            def _corrupting_prefill(
+                layer_idx: int, hidden_states: torch.Tensor, top_k_index: torch.Tensor, *rest: Any
+            ) -> Any:
+                if not did_corrupt[0] and hidden_states.shape[0] == 1:
+                    _corrupt_one_hit(layer_idx, top_k_index[0].tolist())
+                return orig_prefill(layer_idx, hidden_states, top_k_index, *rest)
+
+            patched_methods = [("resolve_decode", orig_resolve), ("execute_prefill", orig_prefill)]
+            cast(Any, res_mgr).resolve_decode = _corrupting_resolve
+            cast(Any, res_mgr).execute_prefill = _corrupting_prefill
 
         try:
             d0, d_long, d0_post, _, reset_err = _run_tier3_sequence(
@@ -3168,8 +3201,8 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
         finally:
             for mlp, orig_fwd in orig_forwards:
                 cast(Any, mlp).forward = orig_fwd
-            if res_mgr is not None and orig_exec_dec is not None:
-                cast(Any, res_mgr).execute_decode = orig_exec_dec
+            for name, original in patched_methods:
+                setattr(res_mgr, name, original)
 
         if corrupt_slot and corrupted_slot_info is None:
             raise RuntimeError("Negative control --corrupt-cached-slot never observed an active VRAM cache hit.")
@@ -3196,8 +3229,7 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     if corrupted_slot_info is not None:
         gate["corrupted_slot"] = corrupted_slot_info
 
-    gate["variant"] = f"{args.cache_policy}_prefetch_{'on' if prefetch else 'off'}"
-    gate["cache_policy"] = args.cache_policy
+    gate["variant"] = f"prefetch_{'on' if prefetch else 'off'}"
     gate["prefetch"] = prefetch
     gate["prompt_kind"] = meta.get("prompt_kind", "random")
     gate["use_triton_ref"] = meta.get("use_triton_ref", True)
@@ -3212,8 +3244,8 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
 def _worker_bench_qwen4(args: argparse.Namespace) -> int:
     import torch
 
-    from .engine import Engine
-    from .loader import load_gguf
+    from qwen4_ssd.engine import Engine
+    from qwen4_ssd.loader import load_gguf
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     prefill_chunk = _env_int("QWEN4_BENCH_PREFILL_CHUNK", 512)
@@ -3230,13 +3262,14 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
     verified_token = _load_verified_stat_token(args)
     results: dict[str, Any] = {}
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -3248,7 +3281,6 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
             kv_dtype=torch.float32,
             vram_cache_mb=args.vram_cache_mb,
             ram_cache_mb=args.ram_cache_mb,
-            cache_policy=args.cache_policy,
             prefetch=prefetch,
         ) as engine,
     ):
@@ -3348,7 +3380,7 @@ def _run_python_worker(
     env["PYTHONPATH"] = repo_root if not existing_pp else f"{repo_root}{os.pathsep}{existing_pp}"
     if verified_receipt is not None:
         env["QWEN4_BENCH_VERIFIED_NONCE"] = verified_receipt[1]
-    cmd = [sys.executable, "-m", "qwen4_ssd.benchmark", *worker_args]
+    cmd = [sys.executable, "-m", "bench.benchmark", *worker_args]
     return subprocess.run(cmd, env=env, capture_output=capture_output, text=True, check=False)
 
 
@@ -3646,7 +3678,7 @@ def _run_tier3_suite(
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
-    all_variants = (("lfu", True), ("lfu", False), ("lru", True), ("lru", False))
+    all_variants = (True, False)  # Lookahead prefetch on / off
 
     def _run_tier3_pass(
         *,
@@ -3654,7 +3686,7 @@ def _run_tier3_suite(
         prompt_kind: str,
         use_triton_ref: bool,
         capture_topk: bool,
-        variants: Sequence[tuple[str, bool]],
+        variants: Sequence[bool],
     ) -> dict[str, Any]:
         ref_logits = work_dir / f"tier3_{tag}_ref.f32"
         ref_meta = work_dir / f"tier3_{tag}_meta.json"
@@ -3709,8 +3741,8 @@ def _run_tier3_suite(
         peak_vram = 0
         peak_rss = 0
 
-        for policy, prefetch in variants:
-            vname = f"{policy}_prefetch_{'on' if prefetch else 'off'}"
+        for prefetch in variants:
+            vname = f"prefetch_{'on' if prefetch else 'off'}"
             out_json = work_dir / f"tier3-{tag}-{vname}.json"
             chk_args = [
                 "--worker",
@@ -3723,8 +3755,6 @@ def _run_tier3_suite(
                 str(ref_meta),
                 "--max-context",
                 str(max_context),
-                "--cache-policy",
-                policy,
                 "--out-json",
                 str(out_json),
             ]
@@ -3806,9 +3836,9 @@ def _run_tier3_suite(
         prompt_kind="random",
         use_triton_ref=False,
         capture_topk=True,
-        variants=(("lfu", True),),
+        variants=(True,),
     )
-    pt_check = pt_suite["variants"]["lfu_prefetch_on"]
+    pt_check = pt_suite["variants"]["prefetch_on"]
 
     failures = list(rand_suite["failures"])
     for fmsg in real_suite["failures"]:
@@ -3871,7 +3901,7 @@ def _run_qwen4_timed_suite(
     sha256: str | None,
     verified_receipt: tuple[Path, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    def _invoke(tag: str, *, mode: str, policy: str, prefetch: bool, include_depth: bool) -> dict[str, Any]:
+    def _invoke(tag: str, *, mode: str, prefetch: bool, include_depth: bool) -> dict[str, Any]:
         out_json = work_dir / f"qwen4-{tag}.json"
         w_args = [
             "--worker",
@@ -3880,8 +3910,6 @@ def _run_qwen4_timed_suite(
             str(model_path),
             "--mode",
             mode,
-            "--cache-policy",
-            policy,
             "--max-context",
             str(max_context),
             "--reps",
@@ -3914,15 +3942,13 @@ def _run_qwen4_timed_suite(
             )
         return json.loads(out_json.read_text(encoding="utf-8"))
 
-    cold = _invoke("cold", mode="cold", policy="lfu", prefetch=True, include_depth=True)
-    warm_primary = _invoke("lfu-prefetch-on", mode="warm", policy="lfu", prefetch=True, include_depth=True)
+    cold = _invoke("cold", mode="cold", prefetch=True, include_depth=True)
+    warm_primary = _invoke("prefetch-on", mode="warm", prefetch=True, include_depth=True)
     cells = {**cold, **warm_primary}
 
     ablations: dict[str, Any] = {
-        "lfu_prefetch_on": warm_primary,
-        "lfu_prefetch_off": _invoke("lfu-prefetch-off", mode="warm", policy="lfu", prefetch=False, include_depth=False),
-        "lru_prefetch_on": _invoke("lru-prefetch-on", mode="warm", policy="lru", prefetch=True, include_depth=False),
-        "lru_prefetch_off": _invoke("lru-prefetch-off", mode="warm", policy="lru", prefetch=False, include_depth=False),
+        "prefetch_on": warm_primary,
+        "prefetch_off": _invoke("prefetch-off", mode="warm", prefetch=False, include_depth=False),
     }
     return cells, ablations
 
@@ -4154,7 +4180,6 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tier3-depth", type=int, default=2048)
     parser.add_argument("--vram-cache-mb", type=float, default=None)
     parser.add_argument("--ram-cache-mb", type=float, default=None)
-    parser.add_argument("--cache-policy", choices=("lfu", "lru"), default="lfu")
     parser.add_argument("--no-prefetch", action="store_true")
     parser.add_argument("--include-depth-cells", action="store_true")
     parser.add_argument("--mode", choices=("cold", "warm"), default="warm")
