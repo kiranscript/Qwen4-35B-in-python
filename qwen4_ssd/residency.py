@@ -12,12 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from .config import Qwen4Config
 from .io import MAX_QUEUE_DEPTH
 from .pinned import host_empty
-from .quant import ExpertSlotLayout, QuantTensor, QuantType, ref_quant_linear
+from .quant import ExpertSlotLayout, QuantType
 
 if TYPE_CHECKING:
     from .io import AsyncReadHandle, BlockReader, ReadRequest
@@ -528,81 +527,23 @@ class ResidencyManager:
             self.stats_callback(total_bytes, elapsed)
         return out
 
-    def _slot_weights(
-        self, slot: torch.Tensor, down_quant_type: QuantType
-    ) -> tuple[QuantTensor, QuantTensor, QuantTensor]:
-        h, i = self.layout.hidden_size, self.layout.intermediate_size
-        down_row = self.layout.down_row_bytes(down_quant_type)
-        down_bytes = self.layout.down_bytes(down_quant_type)
-        gate_qt = QuantTensor(
-            slot[self.layout.gate_offset : self.layout.up_offset].view(i, self.layout.gate_row_bytes),
-            QuantType.Q4_0,
-            i,
-            h,
-        )
-        up_qt = QuantTensor(
-            slot[self.layout.up_offset : self.layout.down_offset].view(i, self.layout.up_row_bytes),
-            QuantType.Q4_0,
-            i,
-            h,
-        )
-        down_qt = QuantTensor(
-            slot[self.layout.down_offset : self.layout.down_offset + down_bytes].view(h, down_row),
-            down_quant_type,
-            h,
-            i,
-        )
-        return gate_qt, up_qt, down_qt
-
-    def _eval_ref_slots(
-        self,
-        x_1d: torch.Tensor,
-        slot_ids: list[int],
-        route_weights: list[float],
-        down_quant_type: QuantType,
-        *,
-        out_dtype: torch.dtype = torch.float64,
-    ) -> torch.Tensor:
-        out = torch.zeros_like(x_1d, dtype=torch.float64)
-        for slot_id, weight in zip(slot_ids, route_weights, strict=True):
-            slot = self.vram_bank[slot_id] if slot_id < self.vram_slots else self.staging[slot_id - self.vram_slots]
-            gate_qt, up_qt, down_qt = self._slot_weights(slot, down_quant_type)
-            g = ref_quant_linear(x_1d, gate_qt, out_dtype=torch.float32)
-            u = ref_quant_linear(x_1d, up_qt, out_dtype=torch.float32)
-            y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
-            out.add_((y * weight).double())
-        return out.to(out_dtype)
-
     def _compute_prefill_batches(
         self,
         x: torch.Tensor,
         batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
         down_quant_type: QuantType,
         *,
-        use_triton: bool,
         out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
-        if self._is_cuda and use_triton:
-            from .kernels import ExpertBatch, triton_moe_prefill
+        from .kernels import ExpertBatch, triton_moe_prefill
 
-            return triton_moe_prefill(
-                x,
-                [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
-                self.layout,
-                down_quant_type,
-                out_dtype=out_dtype,
-            )
-        out = torch.zeros_like(x, dtype=torch.float64)
-        for slot, rows, weights in batches:
-            if not rows.numel():
-                continue
-            gate_qt, up_qt, down_qt = self._slot_weights(slot, down_quant_type)
-            tokens = x.index_select(0, rows)
-            g = ref_quant_linear(tokens, gate_qt, out_dtype=torch.float32)
-            u = ref_quant_linear(tokens, up_qt, out_dtype=torch.float32)
-            y = ref_quant_linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
-            out.index_add_(0, rows, (y * weights.float()[:, None]).double())
-        return out.to(out_dtype)
+        return triton_moe_prefill(
+            x,
+            [ExpertBatch(slot, rows, weights) for slot, rows, weights in batches],
+            self.layout,
+            down_quant_type,
+            out_dtype=out_dtype,
+        )
 
     def _compute_slots(
         self,
@@ -611,23 +552,20 @@ class ResidencyManager:
         weights: list[float],
         down_quant_type: QuantType,
         *,
-        use_triton: bool,
         out_dtype: torch.dtype = torch.float64,
     ) -> torch.Tensor:
-        if self._is_cuda and use_triton:
-            from .kernels import triton_moe_decode
+        from .kernels import triton_moe_decode
 
-            return triton_moe_decode(
-                x_1d,
-                self.vram_bank,
-                self.staging,
-                torch.tensor(slots, dtype=torch.int32, device=self.device),
-                torch.tensor(weights, dtype=torch.float32, device=self.device),
-                self.layout,
-                down_quant_type,
-                out_dtype=out_dtype,
-            )
-        return self._eval_ref_slots(x_1d, slots, weights, down_quant_type, out_dtype=out_dtype)
+        return triton_moe_decode(
+            x_1d,
+            self.vram_bank,
+            self.staging,
+            torch.tensor(slots, dtype=torch.int32, device=self.device),
+            torch.tensor(weights, dtype=torch.float32, device=self.device),
+            self.layout,
+            down_quant_type,
+            out_dtype=out_dtype,
+        )
 
     def _mark_ram_reads(self, ram_slots: Sequence[int]) -> None:
         """Remember RAM slots read by the copies just queued on the copy stream."""
@@ -689,8 +627,6 @@ class ResidencyManager:
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         down_quant_type: QuantType,
-        *,
-        use_triton: bool = True,
     ) -> torch.Tensor:
         """Execute single-token MoE decode across VRAM bank, RAM tier, NVMe, and Staging buffer."""
         expert_ids: list[int] = [int(e) for e in top_k_index[0].tolist()]
@@ -759,7 +695,7 @@ class ResidencyManager:
             # Launch the VRAM hits before blocking on NVMe so the GPU works while the misses are read.
             out_acc = (
                 self._compute_slots(
-                    x_1d, hit_slots, hit_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                    x_1d, hit_slots, hit_weights, down_quant_type, out_dtype=torch.float64
                 )
                 if hit_slots
                 else None
@@ -787,7 +723,7 @@ class ResidencyManager:
             if miss_slots:
                 compute_stream.wait_stream(self._copy_stream)
                 miss_acc = self._compute_slots(
-                    x_1d, miss_slots, miss_weights, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                    x_1d, miss_slots, miss_weights, down_quant_type, out_dtype=torch.float64
                 )
                 if self._decode_staging_done is not None:
                     self._decode_staging_done.record(compute_stream)
@@ -802,7 +738,6 @@ class ResidencyManager:
                 hit_slots + miss_slots,
                 hit_weights + miss_weights,
                 down_quant_type,
-                use_triton=False,
                 out_dtype=torch.float64,
             )
 
@@ -840,8 +775,6 @@ class ResidencyManager:
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         down_quant_type: QuantType,
-        *,
-        use_triton: bool = True,
     ) -> torch.Tensor:
         """Execute Conveyor prefill for one layer chunk across VRAM bank, RAM tier, and NVMe."""
         if hidden_states.shape[0] == 0:
@@ -905,7 +838,7 @@ class ResidencyManager:
 
         if vram_batches:
             out_acc = self._compute_prefill_batches(
-                hidden_states, vram_batches, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                hidden_states, vram_batches, down_quant_type, out_dtype=torch.float64
             )
         else:
             out_acc = torch.zeros_like(hidden_states, dtype=torch.float64)
@@ -978,7 +911,7 @@ class ResidencyManager:
 
             out_acc.add_(
                 self._compute_prefill_batches(
-                    hidden_states, eval_batches, down_quant_type, use_triton=use_triton, out_dtype=torch.float64
+                    hidden_states, eval_batches, down_quant_type, out_dtype=torch.float64
                 )
             )
 

@@ -981,7 +981,6 @@ def _assign_weight(
     target_dtype: torch.dtype,
     expected_shapes: dict[str, tuple[int, ...]],
     loaded_params: set[str],
-    use_triton: bool,
 ) -> None:
     expected_shape = expected_shapes.get(param_name)
     if expected_shape is None:
@@ -997,7 +996,7 @@ def _assign_weight(
             raise ValueError(f"Quantized payload only supported on '.weight' modules, got {param_name!r}.")
         parent_path, _, child_name = mod_path.rpartition(".")
         parent_mod = modules[parent_path]
-        setattr(parent_mod, child_name, QuantLinear(payload.to(device=device), use_triton=use_triton))
+        setattr(parent_mod, child_name, QuantLinear(payload.to(device=device)))
     else:
         module = modules[mod_path]
         materialized = payload.to(device=device, dtype=target_dtype, copy=True).contiguous()
@@ -1016,7 +1015,6 @@ def _load_deltanet_tensor(
     target_dtype: torch.dtype,
     expected_shapes: dict[str, tuple[int, ...]],
     loaded_params: set[str],
-    use_triton: bool,
 ) -> None:
     prefix = f"layers.{layer_idx}.linear_attn"
     num_k = config.linear_num_key_heads
@@ -1035,7 +1033,6 @@ def _load_deltanet_tensor(
             target_dtype=target_dtype,
             expected_shapes=expected_shapes,
             loaded_params=loaded_params,
-            use_triton=use_triton,
         )
 
     if suffix == "attn_qkv_gate.weight":
@@ -1082,7 +1079,6 @@ def _load_deltanet_tensor(
         assign("out_proj.weight", payload)
         deltanet = cast(GatedDeltaNet, modules[prefix])
         deltanet.ssm_out_gguf_v_order = True
-        deltanet.use_triton = use_triton
         return
     raise ValueError(f"Unsupported DeltaNet GGUF tensor blk.{layer_idx}.{suffix!r}.")
 
@@ -1180,7 +1176,6 @@ def load_gguf(
     vram_budget_bytes: int | None = None,
     reserve_bytes: int = DEFAULT_VRAM_RESERVE_BYTES,
     use_io_uring: bool = True,
-    use_triton: bool = True,
     residency: bool = True,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
@@ -1235,7 +1230,6 @@ def load_gguf(
             target_dtype=target_dt,
             expected_shapes=expected_shapes,
             loaded_params=loaded_params,
-            use_triton=use_triton,
         )
 
     reader: BlockReader = open_block_reader(path, use_io_uring=use_io_uring)
@@ -1327,7 +1321,6 @@ def load_gguf(
                     target_dtype=target_dt,
                     expected_shapes=expected_shapes,
                     loaded_params=loaded_params,
-                    use_triton=use_triton,
                 )
             elif suffix in _LAYER_QSA_MAP:
                 assign(f"{lp}.{_LAYER_QSA_MAP[suffix]}", payload, target_dt)
@@ -1350,7 +1343,6 @@ def load_gguf(
             cast(DecoderLayer, model.layers[layer_idx]).mlp.experts.set_streaming(
                 reader,
                 offsets,
-                use_triton=use_triton,
                 scratch=expert_scratch,
                 stats_callback=model._record_nvme_read,
             )

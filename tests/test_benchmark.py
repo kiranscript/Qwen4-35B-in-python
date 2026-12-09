@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+
 
 def _make_fake_llama_cpp_tree(root: Path, *, with_bench: bool = True, with_cuda_libs: bool = True) -> Path:
     (root / "include").mkdir(parents=True, exist_ok=True)
@@ -770,7 +772,9 @@ def test_benchmark_end_to_end_synthetic_gguf_subprocesses(tmp_path: Path, monkey
 import argparse, pathlib, struct, sys
 import numpy as np
 import torch
+sys.path.insert(0, {REPO_ROOT!r})
 from qwen4_ssd import Engine, load_gguf
+from tests.eager_reference import eager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model_path")
@@ -787,15 +791,14 @@ prompts = [
 ]
 rows = []
 topk_rows = []
-with load_gguf(
+with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
     use_io_uring=False,
-    use_triton=False,
     residency=False,
     verify=False,
-) as model:
+)) as model:
     step_layers = []
     if args.topk_out is not None:
         for layer in model.layers:
@@ -1238,7 +1241,6 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
         dtype=torch.float32,
         kv_dtype=torch.float32,
         use_io_uring=False,
-        use_triton=False,
         residency=False,
         verify=False,
     ) as ref_model:
@@ -1359,10 +1361,12 @@ def test_tier2_router_check_negative_control_and_heldout_gate(
     held_fail_bin = tmp_path / "fake_llama_heldout_fail.py"
     held_fail_bin.write_text(
         f"""#!{sys.executable}
-import argparse, pathlib, struct
+import argparse, pathlib, struct, sys
 import numpy as np
 import torch
+sys.path.insert(0, {REPO_ROOT!r})
 from qwen4_ssd import Engine, load_gguf
+from tests.eager_reference import eager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model_path")
@@ -1379,15 +1383,14 @@ prompts = [
 ]
 rows, topk_rows = [], []
 is_heldout = "heldout" in pathlib.Path(args.tokens_path).name
-with load_gguf(
+with eager(load_gguf(
     args.model_path,
     device="cpu",
     dtype=torch.float32,
     use_io_uring=False,
-    use_triton=False,
     residency=False,
     verify=False,
-) as model:
+)) as model:
     step_layers = []
     if args.topk_out is not None:
         for layer in model.layers:

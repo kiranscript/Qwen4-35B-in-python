@@ -33,6 +33,23 @@ import numpy as np
 from qwen4_ssd.loader import PINNED_Q4_0_GGUF, resolve_gguf_path
 from qwen4_ssd.residency import cgroup_memory_max_bytes
 
+
+def _with_reference(load: Any, use_triton: bool, *args: Any, **kwargs: Any) -> Any:
+    """Load a model, swapping in the eager PyTorch reference from the tests unless Triton can run it.
+
+    The package only ships Triton kernels. The oracle lives in ``tests/eager_reference.py`` (ADR-0008), so the PyTorch
+    reference modes (and CPU runs of the synthetic-GGUF tests) need a repo checkout.
+    """
+    model = load(*args, **kwargs)
+    if use_triton and str(kwargs.get("device", "cpu")).split(":")[0] == "cuda":
+        return model
+    try:
+        from tests.eager_reference import eager
+    except ImportError as exc:  # pragma: no cover - only outside a repo checkout
+        raise RuntimeError("The eager PyTorch reference lives in tests/; run from a repo checkout.") from exc
+    return eager(model)
+
+
 if TYPE_CHECKING:
     from qwen4_ssd.engine import Engine, EngineStats
     from qwen4_ssd.state import Qwen4State
@@ -2254,13 +2271,14 @@ def _worker_tier2(args: argparse.Namespace) -> int:
     raw_out = Path(args.raw_out_json) if getattr(args, "raw_out_json", None) else (save_dir / "tier2_raw.json")
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2609,12 +2627,13 @@ def _worker_tier2_diag(args: argparse.Namespace) -> int:
     prompt_reports: list[dict[str, Any]] = []
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            use_triton,
             args.model,
             device=device,
             dtype=diag_dtype,
             max_seq_len=args.max_context,
-            use_triton=use_triton,
             residency=residency,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -2894,13 +2913,14 @@ def _worker_tier3_ref(args: argparse.Namespace) -> int:
     verified_token = _load_verified_stat_token(args)
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            use_triton_ref,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=use_triton_ref,
             residency=False,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -3004,13 +3024,14 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
     corrupted_slot_info: dict[str, Any] | None = None
 
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,
@@ -3127,8 +3148,6 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
                 top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor,
                 down_quant_type: Any,
-                *,
-                use_triton: bool = True,
             ) -> torch.Tensor:
                 nonlocal corrupted_slot_info
                 assert orig_exec_dec is not None and res_mgr is not None
@@ -3152,7 +3171,6 @@ def _worker_tier3_check(args: argparse.Namespace) -> int:
                     top_k_index,
                     top_k_weights,
                     down_quant_type,
-                    use_triton=use_triton,
                 )
 
             cast(Any, res_mgr).execute_decode = _corrupting_exec_dec
@@ -3230,13 +3248,14 @@ def _worker_bench_qwen4(args: argparse.Namespace) -> int:
     verified_token = _load_verified_stat_token(args)
     results: dict[str, Any] = {}
     with (
-        load_gguf(
+        _with_reference(
+            load_gguf,
+            True,
             args.model,
             device=device,
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=args.max_context,
-            use_triton=True,
             residency=True,
             verify=not args.no_verify,
             expected_sha256=args.sha256,

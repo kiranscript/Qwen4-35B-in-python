@@ -11,7 +11,8 @@ import torch
 from qwen4_ssd.config import Qwen4Config
 from qwen4_ssd.io import AsyncReadHandle, ReadRequest, ReadResult, open_block_reader
 from qwen4_ssd.model import ExpertOffset
-from qwen4_ssd.quant import QuantTensor, QuantType, ref_moe
+from qwen4_ssd.quant import QuantTensor, QuantType
+from tests.eager_reference import eager, ref_moe
 
 
 def _make_tiny_residency_config(
@@ -241,7 +242,6 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=6, top_k=2)
     exp_path = tmp_path / "experts.bin"
     offsets, ref_experts = _build_expert_file(exp_path, cfg, seed=31415)
-    use_triton = device == "cuda"
 
     gen = torch.Generator(device="cpu").manual_seed(99)
     x = (torch.randn((1, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.5).to(
@@ -270,34 +270,34 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
 
         hot_ids = torch.tensor([[0, 1]], device=device, dtype=torch.long)
         for _ in range(2):
-            out = mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+            out = mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
             exp = ref_moe(x, ref_l0, hot_ids, weights).to(x.dtype)
             torch.testing.assert_close(out, exp, rtol=0, atol=1e-2)
         assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (2, 0, 2)
 
         # Cold 1-shot misses (2, 3) bypass VRAM eviction via Staging and land in RAM tier
         cold_ids = torch.tensor([[2, 3]], device=device, dtype=torch.long)
-        out_cold = mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        out_cold = mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1)
         torch.testing.assert_close(out_cold, ref_moe(x, ref_l0, cold_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
         assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (2, 0, 4)
 
         # Hot experts (0, 1) are STILL VRAM hits!
-        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
         assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (4, 0, 4)
 
         # Cold experts (2, 3) are in RAM tier (next access hits RAM, still below hot freq=3 so no VRAM eviction)
-        mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1)
         assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (4, 2, 4)
-        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
         assert (mgr_lfu.vram_hits, mgr_lfu.ram_hits, mgr_lfu.nvme_misses) == (6, 2, 4)  # hot freq=4, cold freq=2
 
         # Access (2, 3) 4 more times: on 3rd access freq=5 > 4 promotes both to VRAM
         # (demoting (0, 1) to RAM tier), and the 4th access hits VRAM directly.
         for _ in range(4):
-            mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+            mgr_lfu.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1)
         assert mgr_lfu.vram_hits == 8
         prev_ram = mgr_lfu.ram_hits
-        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lfu.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
         assert mgr_lfu.ram_hits == prev_ram + 2
 
         # 2. LRU: cold 1-shot miss immediately evicts LRU VRAM resident to RAM tier
@@ -311,25 +311,25 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
             cache_policy="lru",
             prefetch=False,
         )
-        mgr_lru.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
-        mgr_lru.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lru.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
+        mgr_lru.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
         assert (mgr_lru.vram_hits, mgr_lru.ram_hits, mgr_lru.nvme_misses) == (2, 0, 2)
 
         # Single access to (1, 0) mixing Q4_0 layer and (0, 2) Q4_1 layer evicts LRU VRAM slot (0, 0) -> RAM
         one_miss = torch.tensor([[2, 1]], device=device, dtype=torch.long)
-        out_mix = mgr_lru.execute_decode(0, x, one_miss, weights, QuantType.Q4_1, use_triton=use_triton)
+        out_mix = mgr_lru.execute_decode(0, x, one_miss, weights, QuantType.Q4_1)
         torch.testing.assert_close(out_mix, ref_moe(x, ref_l0, one_miss, weights).to(x.dtype), rtol=0, atol=1e-2)
         assert (mgr_lru.vram_hits, mgr_lru.ram_hits, mgr_lru.nvme_misses) == (3, 0, 3)
 
         # Accessing (0, 0) now hits RAM (was evicted by LRU), while (0, 2) hits VRAM!
         check_evicted = torch.tensor([[0, 2]], device=device, dtype=torch.long)
-        mgr_lru.execute_decode(0, x, check_evicted, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_lru.execute_decode(0, x, check_evicted, weights, QuantType.Q4_1)
         assert mgr_lru.ram_hits == 1
         assert mgr_lru.vram_hits == 4
 
         # Cross-layer Q4_0 execution in the same global pool
         l1_ids = torch.tensor([[0, 5]], device=device, dtype=torch.long)
-        out_l1 = mgr_lru.execute_decode(1, x, l1_ids, weights, QuantType.Q4_0, use_triton=use_triton)
+        out_l1 = mgr_lru.execute_decode(1, x, l1_ids, weights, QuantType.Q4_0)
         torch.testing.assert_close(out_l1, ref_moe(x, ref_l1, l1_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
 
         # 3. LFU periodic decay ages out stale hot entries
@@ -344,12 +344,12 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
             prefetch=False,
             lfu_decay_interval=4,
         )
-        mgr_decay.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
-        mgr_decay.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_decay.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
+        mgr_decay.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
         for _ in range(4):
-            mgr_decay.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+            mgr_decay.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1)
         before_hits = mgr_decay.vram_hits
-        mgr_decay.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        mgr_decay.execute_decode(0, x, cold_ids, weights, QuantType.Q4_1)
         assert mgr_decay.vram_hits == before_hits + 2
 
         # 4. Zero-slot fallbacks (vram=0 / ram=0 / both=0)
@@ -364,8 +364,8 @@ def test_lfu_staging_bypass_vs_lru_eviction_and_zero_slot_fallbacks(tmp_path: Pa
                 prefetch=False,
             )
             for _ in range(2):
-                o0 = mgr_z.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1, use_triton=use_triton)
-                o1 = mgr_z.execute_decode(1, x, l1_ids, weights, QuantType.Q4_0, use_triton=use_triton)
+                o0 = mgr_z.execute_decode(0, x, hot_ids, weights, QuantType.Q4_1)
+                o1 = mgr_z.execute_decode(1, x, l1_ids, weights, QuantType.Q4_0)
                 torch.testing.assert_close(o0, ref_moe(x, ref_l0, hot_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
                 torch.testing.assert_close(o1, ref_moe(x, ref_l1, l1_ids, weights).to(x.dtype), rtol=0, atol=1e-2)
 
@@ -632,15 +632,14 @@ def test_engine_residency_stats_reset_and_tier3_parity_no_prefetch(
     prompt = [5, 17, 2, 29, 41, 7]
     decode_steps = 6
     vram_mb, ram_mb = cache_caps_mb
-    use_triton = device == "cuda"
 
     with (
-        load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False
+        eager(
+            load_gguf(gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False)
         ) as ref_model,
         Engine(ref_model, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref_engine,
         load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=use_triton, verify=False
+            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False
         ) as fast_model,
         Engine(
             fast_model,
@@ -736,15 +735,14 @@ def test_lookahead_prefetch_tier3_parity_and_qd_cap(
     prompt = [5, 17, 2, 29, 41, 7]
     decode_steps = 5
     vram_mb, ram_mb = cache_caps_mb
-    use_triton = device == "cuda"
 
     with (
-        load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False
+        eager(
+            load_gguf(gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False)
         ) as ref_model,
         Engine(ref_model, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref_engine,
         load_gguf(
-            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, use_triton=use_triton, verify=False
+            gguf_path, device=device, dtype=torch.bfloat16, max_seq_len=64, verify=False
         ) as fast_model,
         Engine(
             fast_model,
@@ -859,7 +857,7 @@ def test_lookahead_prefetch_consumes_hits_without_duplicate_reads_and_drains_on_
         x = torch.randn((1, cfg.hidden_size), dtype=torch.bfloat16)
         w = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
         actual_ids = torch.tensor([[2, 4]], dtype=torch.long)
-        out = mgr.execute_decode(1, x, actual_ids, w, QuantType.Q4_0, use_triton=False)
+        out = mgr.execute_decode(1, x, actual_ids, w, QuantType.Q4_0)
         assert read_batch_calls == []
         assert mgr.prefetch_hits == 2
         assert mgr.nvme_misses == 2
@@ -975,7 +973,6 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
 
     devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
     for dev in devices:
-        use_triton = dev == "cuda"
         gen = torch.Generator(device="cpu").manual_seed(2026)
         x_dec = torch.randn((1, cfg.hidden_size), generator=gen, dtype=torch.float32).to(dev)
         dec_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device=dev)
@@ -1001,7 +998,7 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
             mgr_cold = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=0.0, ram_cache_mb=0.0, prefetch=False
             )
-            out_cold = mgr_cold.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+            out_cold = mgr_cold.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1)
 
             mgr_02 = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
@@ -1012,9 +1009,8 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
                 torch.tensor([[0, 2]], dtype=torch.long, device=dev),
                 torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
                 QuantType.Q4_1,
-                use_triton=use_triton,
             )
-            out_02 = mgr_02.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+            out_02 = mgr_02.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1)
 
             mgr_13 = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
@@ -1025,9 +1021,8 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
                 torch.tensor([[3, 1]], dtype=torch.long, device=dev),
                 torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
                 QuantType.Q4_1,
-                use_triton=use_triton,
             )
-            out_13 = mgr_13.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+            out_13 = mgr_13.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1)
 
             mgr_all = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=many_slots_mb, ram_cache_mb=0.0, prefetch=False
@@ -1038,9 +1033,8 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
                 torch.tensor([[3, 2, 1, 0]], dtype=torch.long, device=dev),
                 dec_w,
                 QuantType.Q4_1,
-                use_triton=use_triton,
             )
-            out_all = mgr_all.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1, use_triton=use_triton)
+            out_all = mgr_all.execute_decode(0, x_dec, dec_ids, dec_w, QuantType.Q4_1)
 
             assert out_cold.dtype == torch.float32
             assert float((out_cold - out_02).abs().max().item()) <= 1e-6
@@ -1048,7 +1042,7 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
             assert float((out_cold - out_all).abs().max().item()) <= 1e-6
 
             # 2. Prefill conveyor batch order invariance (all-VRAM vs 2-slot partial-VRAM+NVMe vs all-NVMe)
-            pre_cold = mgr_cold.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+            pre_cold = mgr_cold.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0)
 
             mgr_split = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=two_slots_mb, ram_cache_mb=0.0, prefetch=False
@@ -1059,15 +1053,14 @@ def test_moe_sum_independent_of_cache_hit_and_chunk_order(tmp_path: Path) -> Non
                 torch.tensor([[2, 5]], dtype=torch.long, device=dev),
                 torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
                 QuantType.Q4_0,
-                use_triton=use_triton,
             )
-            pre_split = mgr_split.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+            pre_split = mgr_split.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0)
 
             mgr_warm = ResidencyManager(
                 cfg, offsets, reader, device=dev, vram_cache_mb=many_slots_mb, ram_cache_mb=0.0, prefetch=False
             )
-            mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
-            pre_warm = mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0, use_triton=use_triton)
+            mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0)
+            pre_warm = mgr_warm.execute_prefill(1, x_pre, pre_ids, pre_w, QuantType.Q4_0)
 
             assert float((pre_cold - pre_split).abs().max().item()) <= 1e-6
             assert float((pre_cold - pre_warm).abs().max().item()) <= 1e-6
@@ -1090,20 +1083,20 @@ def test_lfu_ram_hit_stays_evictable_when_an_earlier_route_needs_a_ram_slot(tmp_
             cfg, offsets, reader, device="cpu", vram_cache_mb=one_slot_mb, ram_cache_mb=one_slot_mb, prefetch=False
         )
         for _ in range(5):  # expert 0 becomes the hot VRAM resident
-            mgr.execute_decode(0, x, torch.tensor([[0]]), torch.ones((1, 1)), QuantType.Q4_1, use_triton=False)
-        mgr.execute_decode(0, x, torch.tensor([[1]]), torch.ones((1, 1)), QuantType.Q4_1, use_triton=False)
+            mgr.execute_decode(0, x, torch.tensor([[0]]), torch.ones((1, 1)), QuantType.Q4_1)
+        mgr.execute_decode(0, x, torch.tensor([[1]]), torch.ones((1, 1)), QuantType.Q4_1)
 
         # NVMe miss 2 is routed before RAM hit 1 and asks for the only RAM slot.
         ids, weights = torch.tensor([[2, 1]]), torch.tensor([[0.6, 0.4]])
-        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1, use_triton=False)
+        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1)
         torch.testing.assert_close(out, ref_moe(x, ref_experts[0], ids, weights).to(x.dtype), rtol=0, atol=1e-2)
         assert mgr.ram_hits == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs asynchronous host-to-GPU copies")
-@pytest.mark.parametrize("use_triton", [True, False])
+@pytest.mark.parametrize("use_oracle", [False, True])
 def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
-    tmp_path: Path, use_triton: bool
+    tmp_path: Path, use_oracle: bool
 ) -> None:
     from qwen4_ssd.residency import ResidencyManager
 
@@ -1127,13 +1120,15 @@ def test_decode_does_not_overwrite_a_ram_slot_while_the_gpu_is_still_copying_it(
             cache_policy="lru",
             prefetch=False,
         )
+        if use_oracle:
+            eager(mgr)
         one = torch.ones((1, 1), device="cuda")
-        mgr.execute_decode(0, x, torch.tensor([[1]], device="cuda"), one, QuantType.Q4_1, use_triton=use_triton)
+        mgr.execute_decode(0, x, torch.tensor([[1]], device="cuda"), one, QuantType.Q4_1)
         ids = torch.tensor([[1, 2]])
         weights = torch.tensor([[0.6, 0.4]])
         torch.cuda.synchronize()
         torch.cuda._sleep(500_000_000)  # hold the GPU so the host runs far ahead of the copy
-        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1, use_triton=use_triton)
+        out = mgr.execute_decode(0, x, ids, weights, QuantType.Q4_1)
         expected = ref_moe(x, ref_l0, ids.cuda(), weights.cuda()).to(x.dtype)
         torch.testing.assert_close(out, expected, rtol=0, atol=1e-2)
         mgr.close()
@@ -1186,7 +1181,7 @@ def test_engine_ram_tier_pins_the_requested_size_not_the_next_power_of_two(tmp_p
 
     def engine_rss_growth_mib(ram_cache_mb: float) -> float:
         with load_gguf(
-            gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=True, verify=False
+            gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False
         ) as model:
             before = _rss_mib()
             with Engine(
@@ -1208,9 +1203,9 @@ def test_engine_ram_tier_pins_the_requested_size_not_the_next_power_of_two(tmp_p
     # Host-to-GPU copies out of the RAM tier still reproduce the reference tokens (Tier 3 parity).
     prompt = [5, 17, 2, 29, 41, 7]
     with (
-        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False) as rm,
+        eager(load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False)) as rm,
         Engine(rm, max_seq_len=64, kv_dtype=torch.bfloat16, residency=False) as ref,
-        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=True, verify=False) as fm,
+        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False) as fm,
         Engine(
             fm, max_seq_len=64, kv_dtype=torch.bfloat16, residency=True, vram_cache_mb=0.0, ram_cache_mb=requested_mib
         ) as fast,

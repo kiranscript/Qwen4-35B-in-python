@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from qwen4_ssd.config import Qwen4Config
 from qwen4_ssd.model import CPUTokenEmbedding, DecoderLayer, QuantLinear
+from tests.eager_reference import eager
 
 
 def _write_synthetic_header_gguf(path: Path, *, extra_tokens: int = 0) -> None:
@@ -848,11 +849,11 @@ def _build_quantized_tiny_gguf(
 
 
 @pytest.mark.parametrize(
-    ("device", "use_triton"),
-    [("cpu", False)] + ([("cuda", True), ("cuda", False)] if torch.cuda.is_available() else []),
+    ("device", "use_oracle"),
+    [("cpu", False)] + ([("cuda", False), ("cuda", True)] if torch.cuda.is_available() else []),
 )
 def test_quantized_tiny_gguf_eager_end_to_end_parity_and_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, use_triton: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, use_oracle: bool
 ) -> None:
     from qwen4_ssd import Engine, Qwen4Model
     from qwen4_ssd.loader import VRAMBudgetError, load_gguf
@@ -875,9 +876,10 @@ def test_quantized_tiny_gguf_eager_end_to_end_parity_and_lifecycle(
         device=device,
         dtype=torch.bfloat16,
         max_seq_len=64,
-        use_triton=use_triton,
         verify=False,
     )
+    if use_oracle:
+        eager(model)
     with Engine(model, max_seq_len=64, kv_dtype=torch.bfloat16) as engine:
         # Check CPU token_embd, Q5_0->Q8_0 fold, GGUF V-order, O_DIRECT PLE, and page-aligned expert matrices
         assert engine.device == torch.device(device if device == "cpu" else "cuda:0")
@@ -962,7 +964,6 @@ def test_quantized_tiny_gguf_fp32_exact_and_engine_vram_budget(tmp_path: Path) -
         device="cpu",
         dtype=torch.float32,
         max_seq_len=64,
-        use_triton=False,
         expected_sha256=digest,
     ) as model:
         # Engine-level fail-fast VRAM check before state allocation
@@ -987,7 +988,6 @@ def test_quantized_tiny_gguf_fp32_exact_and_engine_vram_budget(tmp_path: Path) -
             gguf_path,
             device="cpu",
             max_seq_len=64,
-            use_triton=False,
             expected_sha256=digest,
         ) as default_model,
         Engine(default_model, max_seq_len=64) as default_engine,
@@ -1007,12 +1007,8 @@ def test_cuda_triton_vs_ref_quant_eager_parity(tmp_path: Path) -> None:
     decode_toks = [11, 22, 2, 45]
 
     with (
-        load_gguf(
-            gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=True, verify=False
-        ) as m_triton,
-        load_gguf(
-            gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, use_triton=False, verify=False
-        ) as m_ref,
+        load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False) as m_triton,
+        eager(load_gguf(gguf_path, device="cuda", dtype=torch.bfloat16, max_seq_len=64, verify=False)) as m_ref,
         Engine(m_triton, max_seq_len=64, kv_dtype=torch.bfloat16) as e_triton,
         Engine(m_ref, max_seq_len=64, kv_dtype=torch.bfloat16) as e_ref,
     ):

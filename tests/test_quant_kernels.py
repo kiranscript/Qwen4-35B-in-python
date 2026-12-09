@@ -24,10 +24,10 @@ from qwen4_ssd.quant import (
     fold_q5_0_to_q8_0,
     pack_expert_slot,
     quant_type_from_ggml,
-    ref_quant_linear,
     row_bytes,
     tensor_bytes,
 )
+from tests.eager_reference import ref_moe, ref_quant_linear
 
 CUDA_AVAILABLE = torch.cuda.is_available()
 DEVICES = ["cpu"] + (["cuda"] if CUDA_AVAILABLE else [])
@@ -495,8 +495,6 @@ def test_triton_quant_linear_q6_k_lm_head_248320() -> None:
 
 
 def test_ref_moe_weighs_experts_after_swiglu() -> None:
-    from qwen4_ssd.quant import ref_moe
-
     def constant_weight(value: int) -> QuantTensor:
         raw = np.zeros((32, 18), dtype=np.uint8)
         raw[:, :2] = np.array([1], dtype=np.float16).view(np.uint8)
@@ -542,8 +540,6 @@ def _expert_pools(
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
 def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType) -> None:
     from qwen4_ssd.kernels import triton_moe_decode
-    from qwen4_ssd.quant import ref_moe
-
     layout = ExpertSlotLayout(2048, 512)
     experts, bank, staging = _expert_pools(layout, down_type)
     gen = torch.Generator(device="cuda").manual_seed(4323)
@@ -561,8 +557,6 @@ def test_indexed_decode_reads_bank_and_staging_slots(down_type: QuantType) -> No
 @pytest.mark.parametrize("down_type", [QuantType.Q4_0, QuantType.Q4_1])
 def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantType) -> None:
     from qwen4_ssd.kernels import ExpertBatch, triton_moe_prefill
-    from qwen4_ssd.quant import ref_moe
-
     layout = ExpertSlotLayout(2048, 512)
     experts, bank, staging = _expert_pools(layout, down_type)
     gen = torch.Generator(device="cuda").manual_seed(4324)
@@ -582,8 +576,6 @@ def test_grouped_prefill_uses_each_experts_routed_token_batch(down_type: QuantTy
 @pytest.mark.parametrize("use_staging", [False, True], ids=["bank-only", "staging-only"])
 def test_indexed_decode_can_run_one_pool_while_the_other_is_empty(use_staging: bool) -> None:
     from qwen4_ssd.kernels import triton_moe_decode
-    from qwen4_ssd.quant import ref_moe
-
     layout = ExpertSlotLayout(64, 32)
     experts, bank, staging = _expert_pools(layout, QuantType.Q4_1)
     x = torch.arange(64, device="cuda", dtype=torch.bfloat16) / 8
