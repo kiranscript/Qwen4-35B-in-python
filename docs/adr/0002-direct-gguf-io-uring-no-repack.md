@@ -7,3 +7,7 @@ We stream **Routed experts** directly from the unmodified **Pinned GGUF** via a 
 - **One-time expert-major disk repacker**: simplifies offset alignment, but wastes ~32 GB of disk space and breaks single-file sharing with `llama.cpp` for zero measured NVMe latency gain.
 - **Pure-Python `os.pread` thread pool only**: zero C code, but measurably slower on WSL2 NVMe bursts and still requires aligned `O_DIRECT` buffers; kept as the automatic fallback path.
 - **Link `liburing`**: slightly less syscall boilerplate, but requires installing `liburing-dev` outside Python/gcc.
+
+## Amended (2026-12-09)
+
+The threaded `pread` fallback is removed and `gcc` becomes a stated requirement: the reader reads **Routed experts** with io_uring straight into page-aligned **Expert slots** that copy the file's layout, so there is one read path. (Each `Q4_0` expert matrix is exactly 144 pages, so a matrix's offset modulo 4096 is the same for every expert in a layer.) Revisit only if the Kaggle probe shows io_uring is blocked there and the Kaggle runs prove necessary.

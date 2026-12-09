@@ -43,7 +43,7 @@ The Per-Layer N-gram Embedding lookup table (~20.5B parameters, applied at layer
 _Avoid_: engram, embedding table (unqualified — that refers to the token embedding), n-gram weights
 
 **MTP head**:
-The Multi-Token Prediction layer (`blk.40`) bundled inside the **Pinned GGUF** for speculative decoding. Deferred past v1.
+The Multi-Token Prediction layer (`blk.40`) bundled inside the **Pinned GGUF** for speculative decoding. Not used: measured and rejected for SSD streaming (ADR-0003).
 _Avoid_: draft model, nextn layer
 
 ### Storage & Residency
@@ -53,8 +53,8 @@ The single unmodified `bartowski/Qwen4-35B-A3B-GGUF` (`Qwen4-35B-A3B-Q4_0.gguf`)
 _Avoid_: the weights, the GGUF (unqualified), repacked bundle
 
 **Memory envelope**:
-The hard operating budget this engine is built and verified against: `≤ 4 GiB` GPU VRAM and `≤ 6 GiB` host RAM on Linux/WSL2.
-_Avoid_: hardware limit, laptop specs
+The hard operating budget this engine is built and verified against: a `4 GiB` GPU and a Linux/WSL2 machine with `6 GiB` of RAM, with the engine process held under a published memory cap that allows no swap.
+_Avoid_: hardware limit, laptop specs, 6 GiB process
 
 **Residency tier**:
 One of the three storage levels holding **Routed experts** in descending speed and ascending capacity: the GPU **VRAM bank**, the host **RAM tier**, and the **Pinned GGUF** on NVMe SSD.
@@ -72,12 +72,16 @@ _Avoid_: CPU cache, host offload
 A fixed-size allocation inside the **VRAM bank** or **RAM tier** storing one complete `(layer, expert_id)` **Routed expert** triplet.
 _Avoid_: cache entry, buffer slot, weight block
 
+**Spare slot**:
+One of a small number of **VRAM bank** **Expert slots** kept free during decoding, so a cold **Routed expert** can run without evicting a hot one. It joins the bank only if it scores higher than the weakest resident expert.
+_Avoid_: staging slot, scratch slot
+
 **Staging buffer**:
-A dedicated fixed-size GPU workspace used to run cold one-off **Routed experts** (without evicting hot **Expert slots** from the **VRAM bank**) and to receive double-buffered chunks during **Conveyor prefill**.
+A dedicated fixed-size GPU workspace that receives double-buffered chunks of **Routed experts** during **Conveyor prefill**.
 _Avoid_: scratchpad, temp tensor, bounce buffer (that refers to host `O_DIRECT` I/O memory)
 
 **Lookahead prefetch**:
-Speculative asynchronous SSD reading of layer `L+1`'s predicted **Routed experts** overlapped with layer `L`'s GPU computation.
+Speculative asynchronous SSD reading of the few most likely **Routed experts** for layer `L+1`, overlapped with layer `L`'s GPU computation. A wrong guess never delays the layer that needed something else.
 _Avoid_: preloading, background fetch
 
 **Conveyor prefill**:
@@ -101,6 +105,10 @@ _Avoid_: correctness, equivalence
 **Baseline**:
 Local `llama.cpp` running the exact same **Pinned GGUF** with default offload flags under the same **Memory envelope**, reported side-by-side with this engine (alongside `magnitude` when available).
 _Avoid_: competitor, reference
+
+**Headline benchmark**:
+The single decode-speed figure this project publishes: average generation speed over a committed set of real chat prompts, 128 tokens each with greedy decoding, starting each prompt with an empty expert cache, inside the **Memory envelope**.
+_Avoid_: tg128 (that is the random-token benchmark), headline tok/s (unqualified)
 
 **Tuned baseline**:
 Local `llama.cpp` running the exact same **Pinned GGUF** with tuned offload flags under the same **Memory envelope**, reported alongside the **Baseline** so headline claims never cherry-pick against defaults.

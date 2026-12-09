@@ -13,3 +13,7 @@ Both the **VRAM bank** (~1.55 GiB default) and the pinned **RAM tier** (~1.5 GiB
 The automatic sizes are smaller than estimated above. The **VRAM bank** holds 443 **Expert slots** at an 8,192-token
 context. The automatic **RAM tier** is capped at a quarter of the smallest of host RAM, 6 GiB and the cgroup limit, so
 it stays inside the **Memory envelope** on larger hosts.
+
+## Amended (2026-12-09)
+
+During decoding, cold misses run from a few **Spare slots** in the **VRAM bank** instead of a **Staging buffer**; **Staging buffers** remain only for **Conveyor prefill**. The `--cache-policy lru` toggle is removed: in simulation on real traces, LFU-with-decay beat LRU at every cache size, and a decay half-life of about 8 tokens beat 24.
