@@ -104,7 +104,8 @@ def measure_prompts(
             dtype=torch.float32,
             kv_dtype=torch.float32,
             max_seq_len=max_context,
-            verify=False,  # resolve_gguf_path above already checked the file
+            verify=verify,  # a cached hash makes this free after resolve_gguf_path; the Pinned GGUF can't skip it
+            expected_sha256=sha256,
         ) as loaded,
         Engine(loaded, max_seq_len=max_context, kv_dtype=torch.float32) as engine,
     ):
