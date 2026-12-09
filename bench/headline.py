@@ -219,8 +219,8 @@ def build_report(
         "device": worker["device"],
         "n_tokens": worker["n_tokens"],
         "max_context": worker["max_context"],
-        "decay_half_life": worker["decay_half_life"],
-        "prefetch_k": worker["prefetch_k"],
+        "decay_half_life": worker.get("decay_half_life"),  # absent from the llama.cpp Baseline's worker
+        "prefetch_k": worker.get("prefetch_k"),
         "mean_tok_s": sum(p["tok_s"] for p in prompts) / len(prompts),
         "peak_vram_bytes": max(p["peak_vram_bytes"] for p in prompts),
         "peak_rss_bytes": max(p["peak_rss_bytes"] for p in prompts),
