@@ -23,7 +23,9 @@ if TYPE_CHECKING:
     from .model import ExpertOffset
 
 DEFAULT_VRAM_RESERVE_BYTES = 350 * 1024 * 1024
-DEFAULT_RAM_RESERVE_BYTES = int(1.2 * 1024**3)
+# What the process needs besides the RAM tier: about 1.7 GiB measured before any cache (prototype memprobe.py)
+# plus room to grow. Under the Headline benchmark's 4.25 GiB cap this leaves a RAM tier of about 2.2 GiB.
+DEFAULT_RAM_RESERVE_BYTES = int(2.05 * 1024**3)
 HOST_RAM_ENVELOPE_BYTES = 6 * 1024**3
 # Settings of the cache that Headline benchmark runs tune (#25). Spare slots are VRAM bank slots kept free during
 # decoding so a cold expert can run without evicting a hot one; the default is this many per routed expert of a token.
@@ -121,13 +123,15 @@ def default_ram_tier_budget_bytes(
 ) -> int:
     """Return the automatic RAM tier size in bytes.
 
-    At most a quarter of the smallest of host RAM, the 6 GiB Memory envelope and the cgroup limit,
-    and never more than what is available after ``overhead_bytes`` (reserve plus the landing slots for NVMe reads).
+    Never more than what is available after ``overhead_bytes`` (reserve plus the landing slots for NVMe reads).
+    A cgroup limit inside the 6 GiB Memory envelope is a hard cap, so the tier fills it up to ``overhead_bytes``.
+    Without one the tier is at most a quarter of the smaller of host RAM and the envelope.
     """
     budget = max(0, available_bytes - overhead_bytes)
+    if cgroup_max_bytes is not None and cgroup_max_bytes <= HOST_RAM_ENVELOPE_BYTES:
+        return min(budget, max(0, cgroup_max_bytes - overhead_bytes))
     if total_bytes > 0:
-        ceiling = min(x for x in (total_bytes, HOST_RAM_ENVELOPE_BYTES, cgroup_max_bytes) if x is not None)
-        budget = min(budget, ceiling // 4)
+        budget = min(budget, min(total_bytes, HOST_RAM_ENVELOPE_BYTES) // 4)
     return budget
 
 
