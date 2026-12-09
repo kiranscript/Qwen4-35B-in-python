@@ -5,7 +5,8 @@ tokens each, at a 4,608-token context, in the same 4.25 GiB swapless cgroup behi
 report in the same JSON format. ``llama-bench`` cannot take real prompts, so a small C++ helper is compiled against the
 local llama.cpp build and run once per prompt, with the model evicted from the page cache first (a cold start).
 
-- ``baseline``: llama.cpp's defaults, no offload flags.
+- ``baseline``: every expert on the CPU, everything else on the GPU. With no offload flags at all llama.cpp runs out of
+  GPU memory on this 4 GiB card (the 19 GiB model does not fit), so this is the lightest setting that loads.
 - ``tuned``: all layers on the GPU, experts of the first three layers on the GPU and the rest on the CPU.
 
 Do not wrap either command in ``flock``: they take the GPU lock themselves, after the (slow) tokenising and compiling.
@@ -42,7 +43,14 @@ from bench.headline import (
 )
 
 EXIT_LLAMA_FAILED = 4
-BASELINE_FLAGS: tuple[str, ...] = ()
+BASELINE_FLAGS: tuple[str, ...] = (
+    "-ngl", "99",
+    "-fa", "1",
+    "-ctk", "f16",
+    "-ctv", "f16",
+    "-lzm", "auto",
+    "-ot", r"\.ffn_(gate|up|down)_exps\.weight=CPU",
+)  # fmt: skip
 # The best known llama.cpp setting for this laptop: the experts of layers 0-2 stay on the GPU, the rest go to the CPU.
 TUNED_FLAGS: tuple[str, ...] = (
     "-ngl", "99",
@@ -433,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "baseline",
         choices=sorted(FLAGS),
-        help="baseline: llama.cpp defaults; tuned: first three layers' experts on GPU.",
+        help="baseline: all experts on the CPU; tuned: first three layers' experts on GPU.",
     )
     parser.add_argument("-m", "--model", type=Path, default=None, help="GGUF file (default: the Pinned GGUF).")
     parser.add_argument(
