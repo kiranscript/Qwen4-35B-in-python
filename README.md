@@ -75,6 +75,7 @@ Common options for `qwen4-ssd generate`:
 | `--max-context` | 8192 | Maximum length of the conversation, in tokens |
 | `--temp` | 0.0 | Sampling temperature; 0 always picks the most likely token |
 | `--no-prefetch` | off | Don't load experts early; [slightly faster](#cache-policy-and-prefetch) in our tests |
+| `--prefetch-k` | 5 | How many of the next layer's most likely experts prefetch reads (never more than a token routes to) |
 | `--vram-cache-mb`, `--ram-cache-mb` | automatic | Cache sizes in MiB |
 | `--stats` | off | Print speed, cache and memory statistics |
 

@@ -230,5 +230,5 @@ def test_generate_takes_prefetch_k_from_the_command_line() -> None:
     from qwen4_ssd.cli import build_parser
 
     parse = build_parser().parse_args
-    assert parse(["generate", "m.gguf"]).prefetch_k is None  # the engine's DEFAULT_PREFETCH_K applies
-    assert parse(["generate", "--prefetch-k", "3", "m.gguf"]).prefetch_k == 3
+    assert parse(["generate"]).prefetch_k is None  # the engine's DEFAULT_PREFETCH_K applies
+    assert parse(["generate", "--prefetch-k", "3"]).prefetch_k == 3
