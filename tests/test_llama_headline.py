@@ -163,19 +163,25 @@ def test_expert_cache_fields_are_null_because_llama_cpp_has_no_expert_cache(tmp_
     assert all(p["vram_hit_rate"] is None for p in report["prompts"])
 
 
-def test_baseline_uses_llama_cpp_defaults_and_tuned_keeps_three_layers_of_experts_on_the_gpu(tmp_path: Path) -> None:
+def test_baseline_keeps_every_expert_on_the_cpu_and_tuned_keeps_three_layers_of_experts_on_the_gpu(
+    tmp_path: Path,
+) -> None:
     _, base = _run(tmp_path / "a", "baseline")
     _, tuned = _run(tmp_path / "b", "tuned")
 
     assert base is not None and tuned is not None
-    assert base["engine"] == "llama.cpp" and base["baseline"] == "baseline" and base["llama_cpp"]["flags"] == []
+    assert base["engine"] == "llama.cpp" and base["baseline"] == "baseline"
+    assert base["llama_cpp"]["flags"] == list(BASELINE_FLAGS)
     assert tuned["baseline"] == "tuned"
     flags = tuned["llama_cpp"]["flags"]
     assert flags == list(TUNED_FLAGS)
     override = flags[flags.index("-ot") + 1]
     assert override == r"blk\.([3-9]|[1-3][0-9])\.ffn_(gate|up|down)_exps\.weight=CPU"
     assert flags[flags.index("-ngl") + 1] == "99"
-    assert BASELINE_FLAGS == ()
+    # With no offload flags the 19 GiB of expert weights are sent to the 4 GiB GPU and llama.cpp runs out of memory,
+    # so the Baseline is the lightest setting that loads: everything on the GPU except the experts.
+    assert BASELINE_FLAGS[BASELINE_FLAGS.index("-ot") + 1] == r"\.ffn_(gate|up|down)_exps\.weight=CPU"
+    assert BASELINE_FLAGS[BASELINE_FLAGS.index("-ngl") + 1] == "99"
 
 
 def test_report_records_the_exact_commands(tmp_path: Path) -> None:
@@ -282,4 +288,4 @@ def test_a_baseline_that_cannot_load_gives_an_empty_invalid_report(tmp_path: Pat
 
     assert rc == 4 and report is not None
     assert report["valid"] is False and report["prompts"] == [] and report["mean_tok_s"] is None
-    assert report["llama_cpp"]["flags"] == []
+    assert report["llama_cpp"]["flags"] == list(BASELINE_FLAGS)
