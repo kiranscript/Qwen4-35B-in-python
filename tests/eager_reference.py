@@ -22,9 +22,9 @@ import torch
 import torch.nn.functional as F
 
 from qwen4_ssd.engine import Engine
-from qwen4_ssd.kernels import triton_moe_decode
-from qwen4_ssd.model import GatedDeltaNet, MoEBlock, MoEExperts, QuantLinear
-from qwen4_ssd.quant import QuantTensor, QuantType, dequantize_weight
+from qwen4_ssd.kernels import triton_moe_decode, triton_quant_linear
+from qwen4_ssd.model import GatedDeltaNet, MoEBlock, MoEExperts, PLETable, QuantLinear, Qwen4Model
+from qwen4_ssd.quant import ExpertSlotLayout, QuantTensor, QuantType, dequantize_q4_0
 from qwen4_ssd.residency import ResidencyManager
 
 if TYPE_CHECKING:
@@ -32,6 +32,106 @@ if TYPE_CHECKING:
 
 _REF_CHUNK_ELEMS = 32_000_000
 _REF_CHUNK_ROWS = 16_384
+
+
+def _fp16_fields(raw: torch.Tensor) -> torch.Tensor:
+    # A single block can have contiguous scale bytes at an odd storage offset.
+    return raw.clone(memory_format=torch.contiguous_format).view(torch.float16).float()
+
+
+def dequantize_q4_1(raw: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize GGML ``Q4_1`` blocks (split half-block nibbles + fp16 min) in ``FP32``."""
+    blocks = raw.reshape(*raw.shape[:-1], -1, 20)
+    dm = _fp16_fields(blocks[..., :4])
+    qs = blocks[..., 4:]
+    q = torch.cat(((qs & 0x0F).to(torch.float32), (qs >> 4).to(torch.float32)), dim=-1)
+    return (q * dm[..., 0:1] + dm[..., 1:2]).reshape(*raw.shape[:-1], -1).to(dtype)
+
+
+def dequantize_q5_0(raw: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize GGML ``Q5_0`` blocks (4-bit nibbles + 5th bit from ``qh``) in ``FP32``."""
+    blocks = raw.reshape(*raw.shape[:-1], -1, 22)
+    d = _fp16_fields(blocks[..., :2])
+    qh_bytes = blocks[..., 2:6].to(torch.int64)
+    qh = qh_bytes[..., 0] | (qh_bytes[..., 1] << 8) | (qh_bytes[..., 2] << 16) | (qh_bytes[..., 3] << 24)
+    shifts = torch.arange(32, device=raw.device, dtype=torch.int64)
+    hi_bits = ((qh.unsqueeze(-1) >> shifts) & 1) << 4
+    qs = blocks[..., 6:]
+    lo4 = torch.cat((qs & 0x0F, qs >> 4), dim=-1).to(torch.int64)
+    q = ((lo4 | hi_bits) - 16).to(torch.float32)
+    return (q * d).reshape(*raw.shape[:-1], -1).to(dtype)
+
+
+def dequantize_q8_0(raw: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize GGML ``Q8_0`` blocks (``fp16`` scale + 32 ``int8`` quants) in ``FP32``."""
+    blocks = raw.reshape(*raw.shape[:-1], -1, 34)
+    d = _fp16_fields(blocks[..., :2])
+    qs = blocks[..., 2:].view(torch.int8).to(torch.float32)
+    return (qs * d).reshape(*raw.shape[:-1], -1).to(dtype)
+
+
+def dequantize_q6_k(raw: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize GGML ``Q6_K`` superblocks (256 elems, 210 bytes, trailing ``fp16`` ``d``)."""
+    blocks = raw.reshape(*raw.shape[:-1], -1, 210)
+    prefix, nb = raw.shape[:-1], blocks.shape[-2]
+    ql = blocks[..., :128].reshape(*prefix, nb, 2, 64)
+    qh = blocks[..., 128:192].reshape(*prefix, nb, 2, 32)
+    sc = blocks[..., 192:208].view(torch.int8).to(torch.float32).reshape(*prefix, nb, 16)
+    d = _fp16_fields(blocks[..., 208:210])
+
+    ql_0 = ql[..., :32]
+    ql_1 = ql[..., 32:]
+    q1 = ((ql_0 & 0x0F) | (((qh >> 0) & 3) << 4)).to(torch.int16) - 32
+    q2 = ((ql_1 & 0x0F) | (((qh >> 2) & 3) << 4)).to(torch.int16) - 32
+    q3 = ((ql_0 >> 4) | (((qh >> 4) & 3) << 4)).to(torch.int16) - 32
+    q4 = ((ql_1 >> 4) | (((qh >> 6) & 3) << 4)).to(torch.int16) - 32
+    q = torch.cat((q1, q2, q3, q4), dim=-1).reshape(*prefix, nb, 16, 16).to(torch.float32)
+    return ((d * sc).unsqueeze(-1) * q).reshape(*prefix, nb * 256).to(dtype)
+
+
+_DEQUANTIZERS = {
+    QuantType.Q4_0: dequantize_q4_0,
+    QuantType.Q4_1: dequantize_q4_1,
+    QuantType.Q5_0: dequantize_q5_0,
+    QuantType.Q8_0: dequantize_q8_0,
+    QuantType.Q6_K: dequantize_q6_k,
+}
+
+
+def dequantize_weight(w: QuantTensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize a ``QuantTensor`` using the matching GGML reference implementation."""
+    return _DEQUANTIZERS[w.quant_type](w.data, dtype=dtype)
+
+
+def pack_expert_slot(
+    layout: ExpertSlotLayout,
+    gate_raw: torch.Tensor,
+    up_raw: torch.Tensor,
+    down_raw: torch.Tensor,
+    *,
+    head_offset: int = 0,
+    dst: torch.Tensor,
+) -> torch.Tensor:
+    """Fill an Expert slot as an ``O_DIRECT`` read would: each matrix ``head_offset`` bytes into its region."""
+    dst.zero_()
+    for region, raw in ((layout.gate_offset, gate_raw), (layout.up_offset, up_raw), (layout.down_offset, down_raw)):
+        dst[region + head_offset : region + head_offset + raw.numel()].copy_(raw.reshape(-1))
+    return dst
+
+
+def slot_matrices(
+    layout: ExpertSlotLayout, slot: torch.Tensor, head_offset: int, down_quant_type: QuantType
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The raw gate, up and down bytes in ``slot``, for a layer with the given head offset."""
+    gate, up, down = (
+        slot[region + head_offset : region + head_offset + nbytes]
+        for region, nbytes in (
+            (layout.gate_offset, layout.gate_bytes),
+            (layout.up_offset, layout.gate_bytes),
+            (layout.down_offset, layout.down_bytes(down_quant_type)),
+        )
+    )
+    return gate, up, down
 
 
 def ref_quant_linear(
@@ -125,9 +225,9 @@ def _slot_weights(
 ) -> tuple[QuantTensor, QuantTensor, QuantTensor]:
     layout = mgr.layout
     h, i = layout.hidden_size, layout.intermediate_size
-    gate_raw, up_raw, down_raw = layout.matrices(slot, head_offset, down_quant_type)
+    gate_raw, up_raw, down_raw = slot_matrices(layout, slot, head_offset, down_quant_type)
     gate_qt = QuantTensor(gate_raw.view(i, layout.gate_row_bytes), QuantType.Q4_0, i, h)
-    up_qt = QuantTensor(up_raw.view(i, layout.up_row_bytes), QuantType.Q4_0, i, h)
+    up_qt = QuantTensor(up_raw.view(i, layout.gate_row_bytes), QuantType.Q4_0, i, h)
     down_qt = QuantTensor(down_raw.view(h, layout.down_row_bytes(down_quant_type)), down_quant_type, h, i)
     return gate_qt, up_qt, down_qt
 
@@ -204,7 +304,6 @@ def execute_decode(
         out = triton_moe_decode(
             x_1d,
             mgr.vram_bank,
-            mgr.vram_bank[:0],
             torch.tensor(slots, dtype=torch.int32, device=mgr.device),
             torch.tensor(weights, dtype=torch.float32, device=mgr.device),
             mgr.layout,
@@ -216,6 +315,76 @@ def execute_decode(
         out = _compute_slots(mgr, x_1d, slots, weights, down_quant_type, mgr.head_offsets[layer_idx])
     mgr.admit_decode()
     return out.to(hidden_states.dtype).unsqueeze(0)
+
+
+def experts_forward(
+    self: MoEExperts, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+) -> torch.Tensor:
+    """The uncached reference for a layer's Routed experts: dense weights, or one read per expert from the GGUF.
+
+    A loaded model's experts run through the Triton kernels, or the PyTorch reference on CPU or after ``eager``.
+    """
+    use_reference = getattr(self, "_eager_linear", False) or not hidden_states.is_cuda
+    linear = ref_quant_linear if use_reference else triton_quant_linear
+    out = torch.zeros_like(hidden_states, dtype=torch.float64)
+    for expert_idx in top_k_index.unique().tolist():
+        token_idx, slot_idx = torch.where(top_k_index == expert_idx)
+        x_e = hidden_states[token_idx]
+        weights = top_k_weights[token_idx, slot_idx, None]
+        if self.source is None:
+            assert self.gate_proj is not None and self.up_proj is not None and self.down_proj is not None
+            h = F.silu(F.linear(x_e, self.gate_proj[expert_idx])) * F.linear(x_e, self.up_proj[expert_idx])
+            weighted = F.linear(h, self.down_proj[expert_idx]) * weights
+        else:
+            gate, up, down = _read_expert(self, expert_idx, hidden_states.device)
+            g = linear(x_e, gate, out_dtype=torch.float32)
+            u = linear(x_e, up, out_dtype=torch.float32)
+            weighted = linear(F.silu(g) * u, down, out_dtype=torch.float32) * weights.float()
+        out.index_add_(0, token_idx, weighted.double())
+    return out.to(hidden_states.dtype)
+
+
+def _read_expert(
+    experts: MoEExperts, expert_idx: int, device: torch.device
+) -> tuple[QuantTensor, QuantTensor, QuantTensor]:
+    assert experts.source is not None
+    reader, offsets, stats_callback = experts.source
+    loc = offsets[expert_idx]
+    h, i = experts.hidden_size, experts.intermediate_size
+    parts = (
+        (loc.gate_offset, loc.gate_bytes, loc.gate_quant_type, i, h),
+        (loc.up_offset, loc.up_bytes, loc.up_quant_type, i, h),
+        (loc.down_offset, loc.down_bytes, loc.down_quant_type, h, i),
+    )
+    buffers = [np.empty(nbytes, dtype=np.uint8) for _, nbytes, *_ in parts]
+    t0 = time.perf_counter()
+    reader.read_batch([(offset, nbytes, buf) for (offset, nbytes, *_), buf in zip(parts, buffers, strict=True)])
+    if stats_callback is not None:
+        stats_callback(sum(buf.size for buf in buffers), time.perf_counter() - t0)
+    gate, up, down = (
+        QuantTensor.from_raw(buf, qtype, rows, cols, device=device)
+        for (_, _, qtype, rows, cols), buf in zip(parts, buffers, strict=True)
+    )
+    return gate, up, down
+
+
+def give_ple_table(table: PLETable, weight: torch.Tensor | np.ndarray) -> None:
+    """Serve ``table``'s rows from memory instead of a GGUF. A numpy array holds raw ``BF16`` bytes."""
+    if isinstance(weight, np.ndarray):
+        weight = torch.from_numpy(np.array(weight).view(np.uint16)).view(torch.bfloat16)
+
+    def gather_rows(row_ids: np.ndarray) -> torch.Tensor:
+        n_tokens = 1 if row_ids.ndim == 1 else int(row_ids.shape[0])
+        rows = weight[torch.from_numpy(np.ascontiguousarray(row_ids.reshape(-1), dtype=np.int64))]
+        return rows.reshape(n_tokens, table.embed_dim)
+
+    table.weight = weight  # type: ignore[attr-defined]
+    table.gather_rows = gather_rows  # type: ignore[method-assign]
+
+
+def set_ple_table(model: Qwen4Model, weight: torch.Tensor | np.ndarray, layer_idx: int | None = None) -> None:
+    """Give a model built without a GGUF its PLE table."""
+    give_ple_table(model.ple_tables[next(iter(model.ple_tables)) if layer_idx is None else layer_idx], weight)
 
 
 def _eager_quant_linear(linear: QuantLinear) -> None:
@@ -255,7 +424,7 @@ def eager[T: (torch.nn.Module, ResidencyManager)](target: T) -> T:
         elif isinstance(module, GatedDeltaNet):
             module._scan = _scan  # type: ignore[method-assign]
         elif isinstance(module, MoEExperts):
-            module._linear = ref_quant_linear  # type: ignore[method-assign]
+            module._eager_linear = True  # type: ignore[assignment]
         elif isinstance(module, MoEBlock):
             _eager_moe_block(module)
     return target
@@ -301,6 +470,10 @@ def install_decode_oracle(monkeypatch: pytest.MonkeyPatch | None = None) -> None
     Graphs run on a CUDA device with a residency manager, for a model not marked by :func:`eager`. Anything else
     decodes through :func:`eager_decode_step`.
     """
+    if monkeypatch is None:
+        MoEExperts.forward = experts_forward  # type: ignore[method-assign]
+    else:
+        monkeypatch.setattr(MoEExperts, "forward", experts_forward, raising=False)
     graph_decode_step = Engine.decode_step
     if getattr(graph_decode_step, "is_decode_oracle", False):
         return
@@ -323,7 +496,6 @@ def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let CPU tests run: the package only has CUDA kernels, so on CPU tensors the oracle stands in for them."""
     quant_forward = QuantLinear.forward
     kernel_scan = GatedDeltaNet._scan
-    kernel_linear = MoEExperts._linear
     kernel_batches = ResidencyManager._compute_prefill_batches
 
     def forward(self: QuantLinear, x: torch.Tensor) -> torch.Tensor:
@@ -332,14 +504,10 @@ def use_oracle_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     def scan(q: torch.Tensor, *rest: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return kernel_scan(q, *rest) if q.is_cuda else _scan(q, *rest)
 
-    def linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        return kernel_linear(x, w, out_dtype=out_dtype) if x.is_cuda else ref_quant_linear(x, w, out_dtype=out_dtype)
-
     def batches(self: ResidencyManager, *args: Any, **kwargs: Any) -> None:
         (kernel_batches if self._is_cuda else _compute_prefill_batches)(self, *args, **kwargs)
 
     monkeypatch.setattr(QuantLinear, "forward", forward)
     monkeypatch.setattr(GatedDeltaNet, "_scan", staticmethod(scan))
-    monkeypatch.setattr(MoEExperts, "_linear", staticmethod(linear))
     monkeypatch.setattr(ResidencyManager, "_compute_prefill_batches", batches)
     install_decode_oracle(monkeypatch)

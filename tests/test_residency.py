@@ -13,7 +13,7 @@ from qwen4_ssd.config import Qwen4Config
 from qwen4_ssd.io import open_block_reader
 from qwen4_ssd.model import ExpertOffset
 from qwen4_ssd.quant import QuantTensor, QuantType
-from tests.eager_reference import eager, execute_decode, ref_moe
+from tests.eager_reference import eager, execute_decode, ref_moe, slot_matrices
 
 
 def _make_tiny_residency_config(
@@ -779,7 +779,7 @@ def test_nvme_reads_land_in_slots_in_the_disk_layout_at_the_layers_head_offset(t
             slots = mgr.resolve_decode(layer, [key[1] for key in keys])  # misses are read into Spare slots
             for key, slot in zip(keys, slots, strict=True):
                 loc = model.expert_offsets[key]
-                gate, up, down = mgr.layout.matrices(mgr.vram_bank[slot], head, loc.down_quant_type)
+                gate, up, down = slot_matrices(mgr.layout, mgr.vram_bank[slot], head, loc.down_quant_type)
                 assert bytes(gate.numpy()) == raw[loc.gate_offset : loc.gate_offset + loc.gate_bytes]
                 assert bytes(up.numpy()) == raw[loc.up_offset : loc.up_offset + loc.up_bytes]
                 assert bytes(down.numpy()) == raw[loc.down_offset : loc.down_offset + loc.down_bytes]
@@ -788,12 +788,12 @@ def test_nvme_reads_land_in_slots_in_the_disk_layout_at_the_layers_head_offset(t
 
 def test_meminfo_q4_0_layout_load_gguf_residency_flag_and_warm_reset(tmp_path: Path) -> None:
     from qwen4_ssd import Engine, load_gguf
-    from qwen4_ssd.residency import ResidencyManager, available_host_ram_bytes
+    from qwen4_ssd.residency import ResidencyManager, _read_meminfo_bytes
 
     fake_meminfo = tmp_path / "meminfo"
     fake_meminfo.write_text("MemTotal:        6000000 kB\nMemFree:          100000 kB\nMemAvailable:    2500000 kB\n")
-    assert available_host_ram_bytes(fake_meminfo) == 2500000 * 1024
-    assert available_host_ram_bytes("/proc/meminfo") > 0
+    assert _read_meminfo_bytes(fake_meminfo) == (2500000 * 1024, 6000000 * 1024)
+    assert _read_meminfo_bytes("/proc/meminfo")[0] > 0
 
     # Q4_0-only offsets yield Q4_0 ExpertSlotLayout (smaller than Q4_1)
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=4, top_k=2)
@@ -843,11 +843,11 @@ def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_overri
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import qwen4_ssd.residency as residency_mod
-    from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager, total_host_ram_bytes
+    from qwen4_ssd.residency import DEFAULT_RAM_RESERVE_BYTES, ResidencyManager, _read_meminfo_bytes
 
     fake_meminfo = tmp_path / "meminfo_cap"
     fake_meminfo.write_text("MemTotal:        6000000 kB\nMemFree:         5000000 kB\nMemAvailable:    5000000 kB\n")
-    assert total_host_ram_bytes(fake_meminfo) == 6000000 * 1024
+    assert _read_meminfo_bytes(fake_meminfo)[1] == 6000000 * 1024
 
     cfg = _make_tiny_residency_config(num_layers=2, num_experts=16, top_k=2)
     offsets, total_bytes = _make_dummy_offsets(cfg)
@@ -861,8 +861,7 @@ def test_auto_ram_tier_caps_at_25_percent_of_memtotal_and_allows_explicit_overri
         mem_total_for_3_slots = 4 * (3 * slot_bytes + 123)
         bounce_bytes = 3 * probe.staging_slots * slot_bytes
         mem_avail_huge = DEFAULT_RAM_RESERVE_BYTES + bounce_bytes + 12 * slot_bytes
-        monkeypatch.setattr(residency_mod, "available_host_ram_bytes", lambda *a, **kw: mem_avail_huge)
-        monkeypatch.setattr(residency_mod, "total_host_ram_bytes", lambda *a, **kw: mem_total_for_3_slots)
+        monkeypatch.setattr(residency_mod, "_read_meminfo_bytes", lambda: (mem_avail_huge, mem_total_for_3_slots))
         monkeypatch.setattr(residency_mod, "cgroup_memory_max_bytes", lambda *a, **kw: None)
 
         mgr_auto = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0)
@@ -1028,8 +1027,7 @@ def test_default_ram_tier_fills_the_cgroup_cap_minus_the_reserve(
     exp_path = tmp_path / "cgroup_cap.bin"
     exp_path.write_bytes(b"\x00" * (total_bytes + 4096))
     gib = 1024**3
-    monkeypatch.setattr(residency_mod, "available_host_ram_bytes", lambda *a, **kw: 64 * gib)
-    monkeypatch.setattr(residency_mod, "total_host_ram_bytes", lambda *a, **kw: 64 * gib)
+    monkeypatch.setattr(residency_mod, "_read_meminfo_bytes", lambda: (64 * gib, 64 * gib))
 
     with open_block_reader(exp_path) as reader:
         probe = ResidencyManager(cfg, offsets, reader, device="cpu", vram_cache_mb=0, ram_cache_mb=0)

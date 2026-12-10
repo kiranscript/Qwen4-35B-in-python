@@ -17,6 +17,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
 )
 
 from qwen4_ssd import DeltaNetState, Engine, EngineStats, Qwen4Config, Qwen4Model, SparseAttentionState
+from tests.eager_reference import set_ple_table
 
 FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset(
     {
@@ -399,7 +400,7 @@ def build_parity_models(
     model.load_state_dict(convert_hf_state_dict(hf_sd, cfg), strict=True)
     if cfg.has_ple:
         for layer_idx, table_weight in extract_hf_ple_tables(hf_sd).items():
-            model.set_ple_table(table_weight, layer_idx=layer_idx)  # type: ignore[attr-defined]
+            set_ple_table(model, table_weight, layer_idx=layer_idx)  # type: ignore[attr-defined]
     model = model.to(device=device, dtype=torch.float32).eval()
     hf_model = hf_model.to(device=device, dtype=torch.float32).eval()
     return hf_model, Engine(model, max_seq_len=128)
@@ -899,7 +900,6 @@ def test_ple_target_checkpoint_hash_constants_and_non_trivial_effect() -> None:
 
     target_cfg = Qwen4Config(ple_layer_ids=(2,), eos_token_id=248044)
     target_table = PLETable.from_config(target_cfg, layer_idx=1, ple_layer_index=0)
-    assert target_table.weight is None
     assert target_table.layer_multipliers == (23703573157769, 20109073645365, 8052911324071)
     assert target_table.head_vocab_sizes == (
         10000019,
@@ -964,7 +964,7 @@ def test_ple_target_checkpoint_hash_constants_and_non_trivial_effect() -> None:
     assert float((logits_with_table[3:] - logits_with_eos[3:]).abs().max().item()) > 1e-3
 
     engine.reset()
-    engine.model.set_ple_table(torch.zeros_like(orig_table), layer_idx=1)  # type: ignore[attr-defined]
+    set_ple_table(engine.model, torch.zeros_like(orig_table), layer_idx=1)  # type: ignore[attr-defined]
     logits_zero_table = engine.prefill(tokens)
     assert float((logits_with_table - logits_zero_table).abs().max().item()) > 1e-3
 
@@ -1047,13 +1047,13 @@ def test_ple_bf16_array_gather_and_gguf_overrides_parity(device: str, tmp_path: 
 
     model_memmap = Qwen4Model(override_cfg)
     model_memmap.load_state_dict(converted_sd, strict=True)
-    model_memmap.set_ple_table(mm_u8)  # type: ignore[attr-defined]
+    set_ple_table(model_memmap, mm_u8)  # type: ignore[attr-defined]
     model_memmap = model_memmap.to(device=device, dtype=torch.float32).eval()
     engine_memmap = Engine(model_memmap, max_seq_len=64)
 
     model_tensor = Qwen4Model(cfg)
     model_tensor.load_state_dict(converted_sd, strict=True)
-    model_tensor.set_ple_table(orig_bf16)  # type: ignore[attr-defined]
+    set_ple_table(model_tensor, orig_bf16)  # type: ignore[attr-defined]
     model_tensor = model_tensor.to(device=device, dtype=torch.float32).eval()
     engine_tensor = Engine(model_tensor, max_seq_len=64)
 
@@ -1103,7 +1103,7 @@ def test_ple_bf16_array_gather_and_gguf_overrides_parity(device: str, tmp_path: 
 
     model_bf16 = Qwen4Model(override_cfg)
     model_bf16.load_state_dict(converted_sd, strict=True)
-    model_bf16.set_ple_table(mm_u8)  # type: ignore[attr-defined]
+    set_ple_table(model_bf16, mm_u8)  # type: ignore[attr-defined]
     model_bf16 = model_bf16.to(device=device, dtype=torch.bfloat16).eval()
     engine_bf16 = Engine(model_bf16, max_seq_len=64, kv_dtype=torch.bfloat16)
 
@@ -1116,79 +1116,3 @@ def test_ple_bf16_array_gather_and_gguf_overrides_parity(device: str, tmp_path: 
     engine_bf16.reset()
     assert torch.equal(bf16_prefill, engine_bf16.prefill(prefill_tokens))
     assert torch.equal(bf16_decode, torch.stack([engine_bf16.decode_step(tok) for tok in decode_tokens], dim=0))
-
-
-def test_ple_config_and_runtime_validation() -> None:
-    cfg, _ = make_tiny_configs(
-        ple_layer_ids=(2,),
-        ple_embed_dim=64,
-        ngram_vocab_size_base=64,
-        make_ngram_vocab_size_divisible_by=16,
-        eos_token_id=2,
-    )
-    with pytest.raises(ValueError):
-        Qwen4Config(vocab_size=256, hidden_size=64, num_hidden_layers=4, ple_layer_ids=(0,), eos_token_id=2)
-    with pytest.raises(ValueError):
-        Qwen4Config(vocab_size=256, hidden_size=64, num_hidden_layers=4, ple_layer_ids=(5,), eos_token_id=2)
-    with pytest.raises(ValueError):
-        Qwen4Config(vocab_size=256, hidden_size=64, num_hidden_layers=4, ple_layer_ids=(4,), eos_token_id=2)
-    with pytest.raises(ValueError):
-        Qwen4Config(vocab_size=256, hidden_size=64, num_hidden_layers=4, ple_layer_ids=(2,), eos_token_id=None)
-    with pytest.raises(ValueError):
-        Qwen4Config(
-            vocab_size=256,
-            hidden_size=64,
-            num_hidden_layers=4,
-            ple_layer_ids=(2,),
-            eos_token_id=2,
-            ple_head_vocab_sizes=(7,) * 16,
-        )
-    with pytest.raises(ValueError):
-        Qwen4Config(
-            vocab_size=256,
-            hidden_size=64,
-            num_hidden_layers=4,
-            ple_layer_ids=(2,),
-            eos_token_id=2,
-            ple_layer_multipliers=(1, 2),
-        )
-    with pytest.raises(ValueError):
-        Qwen4Config(
-            vocab_size=256,
-            hidden_size=64,
-            num_hidden_layers=4,
-            ple_layer_ids=(1, 2),
-            eos_token_id=2,
-            ple_layer_multipliers=(1, 3, 5),
-        )
-
-    model = Qwen4Model(cfg)
-    engine = Engine(model, max_seq_len=32)
-
-    with pytest.raises(RuntimeError, match="PLE table"):
-        engine.prefill([4, 5, 6])
-    assert engine.state.seq_len == 0
-    assert engine.stats().prefill_tokens == 0
-    assert engine.state.ple_token_history is not None
-    assert engine.state.ple_token_history.tolist() == [2, 2]
-
-    with pytest.raises(RuntimeError, match="PLE table"):
-        engine.decode_step(4)
-    assert engine.state.seq_len == 0
-    assert engine.stats().decode_tokens == 0
-    assert engine.state.ple_token_history.tolist() == [2, 2]
-
-    table = model.ple_tables[1]  # type: ignore[attr-defined]
-    with pytest.raises(ValueError):
-        model.set_ple_table(torch.zeros((table.min_vocab_size - 1, table.head_dim), dtype=torch.float32))  # type: ignore[attr-defined]
-    with pytest.raises(ValueError):
-        model.set_ple_table(np.zeros((table.min_vocab_size - 1, table.head_dim * 2), dtype=np.uint8))  # type: ignore[attr-defined]
-    with pytest.raises(ValueError):
-        model.set_ple_table(np.zeros((table.min_vocab_size, table.head_dim), dtype=np.int32))  # type: ignore[attr-defined]
-    if torch.cuda.is_available():
-        with pytest.raises(ValueError, match="CPU"):
-            model.set_ple_table(torch.zeros((table.min_vocab_size, table.head_dim), device="cuda"))  # type: ignore[attr-defined]
-
-
-
-

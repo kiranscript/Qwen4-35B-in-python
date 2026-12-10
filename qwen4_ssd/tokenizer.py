@@ -19,15 +19,6 @@ if TYPE_CHECKING:
 
 from .loader import PINNED_Q4_0_GGUF, GGUFHeader, parse_gguf_header
 
-QWEN4_VOCAB_SIZE = 248_320
-QWEN4_BASE_VOCAB_SIZE = 248_044
-QWEN4_ENDOFTEXT_TOKEN_ID = 248_044
-QWEN4_IM_START_TOKEN_ID = 248_045
-QWEN4_IM_END_TOKEN_ID = 248_046
-QWEN4_THINK_START_TOKEN_ID = 248_068
-QWEN4_THINK_END_TOKEN_ID = 248_069
-QWEN4_STOP_TOKEN_IDS = frozenset({QWEN4_IM_END_TOKEN_ID, QWEN4_ENDOFTEXT_TOKEN_ID})
-
 PAT_STR = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -37,42 +28,6 @@ PAT_STR = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
-
-QWEN4_CONTROL_TOKENS: dict[int, str] = {
-    248_044: "<|endoftext|>",
-    248_045: "<|im_start|>",
-    248_046: "<|im_end|>",
-    248_047: "<|object_ref_start|>",
-    248_048: "<|object_ref_end|>",
-    248_049: "<|box_start|>",
-    248_050: "<|box_end|>",
-    248_051: "<|quad_start|>",
-    248_052: "<|quad_end|>",
-    248_053: "<|vision_start|>",
-    248_054: "<|vision_end|>",
-    248_055: "<|vision_pad|>",
-    248_056: "<|image_pad|>",
-    248_057: "<|video_pad|>",
-    248_058: "<tool_call>",
-    248_059: "</tool_call>",
-    248_060: "<|fim_prefix|>",
-    248_061: "<|fim_middle|>",
-    248_062: "<|fim_suffix|>",
-    248_063: "<|fim_pad|>",
-    248_064: "<|repo_name|>",
-    248_065: "<|file_sep|>",
-    248_066: "<tool_response>",
-    248_067: "</tool_response>",
-    248_068: "<think>",
-    248_069: "</think>",
-    248_070: "<|audio_start|>",
-    248_071: "<|audio_end|>",
-    248_072: "<tts_pad>",
-    248_073: "<tts_text_bos>",
-    248_074: "<tts_text_eod>",
-    248_075: "<tts_text_bos_single>",
-    248_076: "<|audio_pad|>",
-}
 
 VISIBLE_SPECIAL_TOKENS = frozenset(
     {
@@ -85,9 +40,6 @@ VISIBLE_SPECIAL_TOKENS = frozenset(
     }
 )
 
-_KNOWN_CONTROL_STRINGS = frozenset(QWEN4_CONTROL_TOKENS.values())
-_RESERVED_PAD_RE = re.compile(r"^\[PAD\d+\]$")
-_ANGLE_CONTROL_RE = re.compile(r"^<\|[^|\s]+\|>$")
 _BYTE_TOKEN_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 
 
@@ -123,12 +75,6 @@ def gpt2_unicode_to_bytes(token: str) -> bytes:
         raise ValueError(f"Non-GPT2 byte character {exc.args[0]!r} in token {token!r}.") from exc
 
 
-def bytes_to_gpt2_unicode(raw: bytes) -> str:
-    """Encode raw bytes into GPT-2's reversible Unicode BPE representation."""
-    table = gpt2_bytes_to_unicode()
-    return "".join(table[b] for b in raw)
-
-
 @dataclass(frozen=True)
 class EncodeSegment:
     """One chat-template segment specifying whether control tokens may be matched."""
@@ -144,20 +90,20 @@ class Qwen4Tokenizer:
         self,
         encoding: tiktoken.Encoding,
         *,
-        special_tokens: dict[str, int] | None = None,
-        stop_token_ids: frozenset[int] = QWEN4_STOP_TOKEN_IDS,
-        suppressed_token_ids: frozenset[int] = frozenset(),
-        eos_token_id: int | None = None,
-        vocab_size: int | None = None,
+        special_tokens: dict[str, int],
+        stop_token_ids: frozenset[int],
+        suppressed_token_ids: frozenset[int],
+        eos_token_id: int | None,
+        vocab_size: int,
         rank_to_id: dict[int, int] | None = None,
         id_to_rank: dict[int, int] | None = None,
     ) -> None:
         self.encoding = encoding
-        self.special_tokens = dict(special_tokens) if special_tokens is not None else {}
+        self.special_tokens = dict(special_tokens)
         self.stop_token_ids = stop_token_ids
         self.suppressed_token_ids = suppressed_token_ids
         self.eos_token_id = eos_token_id
-        self.vocab_size = encoding.n_vocab if vocab_size is None else vocab_size
+        self.vocab_size = vocab_size
         self._rank_to_id = rank_to_id
         self._id_to_rank = id_to_rank
 
@@ -187,11 +133,8 @@ class Qwen4Tokenizer:
         turn_index: int = 0,
         system: str | None = None,
         thinking: bool = True,
-        close_previous: bool = True,
     ) -> list[EncodeSegment]:
         """Build anti-injection ChatML segments for turn 0 or an incremental follow-up turn."""
-        if turn_index < 0:
-            raise ValueError(f"turn_index must be >= 0, got {turn_index}.")
         segments: list[EncodeSegment] = []
         if turn_index == 0:
             effort = "high" if thinking else "off"
@@ -212,7 +155,7 @@ class Qwen4Tokenizer:
                 )
             user_prefix = "<|im_start|>user\n"
         else:
-            user_prefix = "<|im_end|>\n<|im_start|>user\n" if close_previous else "<|im_start|>user\n"
+            user_prefix = "<|im_end|>\n<|im_start|>user\n"
 
         assistant_tail = "<|im_end|>\n<|im_start|>assistant\n<think>"
         if not thinking:
@@ -226,16 +169,6 @@ class Qwen4Tokenizer:
         )
         return segments
 
-    def build_chat_segments(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        thinking: bool = True,
-    ) -> list[EncodeSegment]:
-        """Build segmented Qwen4 single-turn ChatML segments."""
-        return self.build_turn_segments(prompt, turn_index=0, system=system, thinking=thinking)
-
     def encode_chat_turn(
         self,
         user_message: str,
@@ -243,17 +176,10 @@ class Qwen4Tokenizer:
         turn_index: int = 0,
         system: str | None = None,
         thinking: bool = True,
-        close_previous: bool = True,
     ) -> list[int]:
         """Encode one user turn (turn 0 with system headers, or incremental turn > 0)."""
         return self.encode_segments(
-            self.build_turn_segments(
-                user_message,
-                turn_index=turn_index,
-                system=system,
-                thinking=thinking,
-                close_previous=close_previous,
-            )
+            self.build_turn_segments(user_message, turn_index=turn_index, system=system, thinking=thinking)
         )
 
     def encode_chat_prompt(
@@ -267,16 +193,12 @@ class Qwen4Tokenizer:
         """Encode a single prompt with or without Qwen4's anti-injection ChatML template."""
         if not use_chat_template:
             return self.encode_segment(prompt, allow_special=False)
-        return self.encode_segments(self.build_chat_segments(prompt, system=system, thinking=thinking))
+        return self.encode_chat_turn(prompt, system=system, thinking=thinking)
 
     def decode_token_bytes(self, token_id: int) -> bytes:
         """Return raw UTF-8 bytes for a single base or special token ID."""
         internal_id = self._id_to_rank[token_id] if self._id_to_rank is not None else token_id
         return self.encoding.decode_single_token_bytes(internal_id)
-
-    def is_stop_token(self, token_id: int) -> bool:
-        """Return whether ``token_id`` terminates generation."""
-        return token_id in self.stop_token_ids
 
     def is_suppressed_token(self, token_id: int) -> bool:
         """Return whether ``token_id`` should be omitted from user-visible decoded text."""
@@ -310,7 +232,7 @@ def _resolve_gguf_tokenizer_source(source: str | Path) -> Path:
     return path
 
 
-def _decode_gguf_token_bytes(tok_str: str, ttype: int | None) -> bytes:
+def _decode_gguf_token_bytes(tok_str: str, ttype: int) -> bytes:
     if ttype == int(TokenType.BYTE):
         m = _BYTE_TOKEN_RE.match(tok_str)
         if m is not None:
@@ -392,15 +314,9 @@ def load_tokenizer_from_gguf(source: str | Path | GGUFHeader) -> Qwen4Tokenizer:
     tokens = [str(tok) for tok in raw_tokens]
 
     raw_types = header.kv.get("tokenizer.ggml.token_type")
-    token_types: list[int] | None = None
-    if raw_types is not None:
-        if isinstance(raw_types, (str, bytes)) or not isinstance(raw_types, Sequence):
-            raise ValueError("GGUF metadata 'tokenizer.ggml.token_type' must be a sequence of ints.")
-        token_types = [int(t) for t in raw_types]
-        if len(token_types) != len(tokens):
-            raise ValueError(
-                f"Mismatched tokenizer.ggml.tokens ({len(tokens)}) and token_type ({len(token_types)})."
-            )
+    if raw_types is None or len(raw_types) != len(tokens):
+        raise ValueError("GGUF metadata 'tokenizer.ggml.token_type' must give one type per token.")
+    token_types = [int(t) for t in raw_types]
 
     raw_eos = header.kv.get("tokenizer.ggml.eos_token_id")
     eos_token_id = int(raw_eos) if raw_eos is not None else None
@@ -409,35 +325,15 @@ def load_tokenizer_from_gguf(source: str | Path | GGUFHeader) -> Qwen4Tokenizer:
     special_tokens: dict[str, int] = {}
     base_str_to_id: dict[str, int] = {}
 
-    if token_types is not None:
-        for idx, (tok_str, ttype) in enumerate(zip(tokens, token_types, strict=True)):
-            if ttype == int(TokenType.UNUSED):
-                special_tokens[f"<|reserved_token_{idx}|>"] = idx
-            elif ttype in (int(TokenType.CONTROL), int(TokenType.USER_DEFINED), int(TokenType.UNKNOWN)):
-                key = tok_str if tok_str and tok_str not in special_tokens else f"<|reserved_token_{idx}|>"
-                special_tokens[key] = idx
-            else:
-                raw_bytes = _decode_gguf_token_bytes(tok_str, ttype)
-                mergeable_ranks[raw_bytes] = idx
-                base_str_to_id[tok_str] = idx
-    elif len(tokens) == QWEN4_VOCAB_SIZE:
-        for idx in range(QWEN4_BASE_VOCAB_SIZE):
-            tok_str = tokens[idx]
-            mergeable_ranks[gpt2_unicode_to_bytes(tok_str)] = idx
+    for idx, (tok_str, ttype) in enumerate(zip(tokens, token_types, strict=True)):
+        if ttype == int(TokenType.UNUSED):
+            special_tokens[f"<|reserved_token_{idx}|>"] = idx
+        elif ttype in (int(TokenType.CONTROL), int(TokenType.USER_DEFINED), int(TokenType.UNKNOWN)):
+            key = tok_str if tok_str and tok_str not in special_tokens else f"<|reserved_token_{idx}|>"
+            special_tokens[key] = idx
+        else:
+            mergeable_ranks[_decode_gguf_token_bytes(tok_str, ttype)] = idx
             base_str_to_id[tok_str] = idx
-        for idx in range(QWEN4_BASE_VOCAB_SIZE, QWEN4_VOCAB_SIZE):
-            tok_str = tokens[idx]
-            name = f"<|reserved_token_{idx}|>" if _RESERVED_PAD_RE.match(tok_str) else tok_str
-            special_tokens[name] = idx
-    else:
-        for idx, tok_str in enumerate(tokens):
-            if _RESERVED_PAD_RE.match(tok_str):
-                special_tokens[f"<|reserved_token_{idx}|>"] = idx
-            elif tok_str in _KNOWN_CONTROL_STRINGS or _ANGLE_CONTROL_RE.match(tok_str):
-                special_tokens[tok_str] = idx
-            else:
-                mergeable_ranks[gpt2_unicode_to_bytes(tok_str)] = idx
-                base_str_to_id[tok_str] = idx
 
     raw_merges = header.kv.get("tokenizer.ggml.merges")
     rank_to_id: dict[int, int] | None = None
@@ -463,8 +359,6 @@ def load_tokenizer_from_gguf(source: str | Path | GGUFHeader) -> Qwen4Tokenizer:
             stop_ids.add(special_tokens[stop_name])
     if eos_token_id is not None:
         stop_ids.add(eos_token_id)
-    if not stop_ids:
-        stop_ids.update(QWEN4_STOP_TOKEN_IDS)
 
     suppressed_ids = frozenset(
         idx for name, idx in special_tokens.items() if name not in VISIBLE_SPECIAL_TOKENS

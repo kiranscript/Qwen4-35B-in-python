@@ -26,7 +26,7 @@ from gguf import (
 from .config import Qwen4Config
 from .io import BlockReader, compile_io_uring_shim, open_block_reader
 from .model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, GatedDeltaNet, QuantLinear, Qwen4Model
-from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0, quant_type_from_ggml
+from .quant import QuantTensor, QuantType, fold_q5_0_to_q8_0
 from .residency import DEFAULT_VRAM_RESERVE_BYTES, _resolve_device
 from .state import state_vram_bytes
 
@@ -181,7 +181,6 @@ def resolve_gguf_path(
     *,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
-    revision: str | None = None,
     verify: bool = True,
     cache_dir: str | Path | None = None,
     _verified_stat_token: tuple[int, int, int, int, str] | None = None,
@@ -194,11 +193,6 @@ def resolve_gguf_path(
 
     if source is None:
         active_manifest = PINNED_Q4_0_GGUF if active_manifest is None else active_manifest
-        if revision is not None and revision != active_manifest.revision:
-            raise ValueError(
-                f"Pinned GGUF revision mismatch for {active_manifest.repo_id}: "
-                f"expected {active_manifest.revision!r}, got {revision!r}."
-            )
         import huggingface_hub
 
         downloaded = huggingface_hub.hf_hub_download(
@@ -224,11 +218,6 @@ def resolve_gguf_path(
     if active_manifest is not None:
         if not verify:
             raise ValueError("Cannot skip SHA-256 verification for a pinned GGUF manifest.")
-        if revision is not None and revision != active_manifest.revision:
-            raise ValueError(
-                f"Pinned GGUF revision mismatch for {active_manifest.repo_id}: "
-                f"expected {active_manifest.revision!r}, got {revision!r}."
-            )
         actual_size = path.stat().st_size
         if actual_size != active_manifest.size_bytes:
             raise ValueError(
@@ -250,8 +239,6 @@ def resolve_gguf_path(
             )
         return path
 
-    if revision is not None:
-        raise ValueError("revision verification requires a PinnedGGUFManifest.")
     if expected_sha256 is not None:
         if not verify:
             raise ValueError("Cannot skip SHA-256 verification when expected_sha256 is provided.")
@@ -308,8 +295,6 @@ class _PrefixCursor:
     """Incrementally growing header prefix buffer backed by os.pread (zero mmap)."""
 
     def __init__(self, fd: int, file_size: int, initial_chunk_bytes: int = _DEFAULT_PREFIX_BYTES) -> None:
-        if initial_chunk_bytes <= 0:
-            raise ValueError(f"initial_chunk_bytes must be positive, got {initial_chunk_bytes}.")
         self._fd = fd
         self._file_size = file_size
         self._chunk = initial_chunk_bytes
@@ -413,8 +398,6 @@ def parse_gguf_header(path: str | Path, *, initial_chunk_bytes: int = _DEFAULT_P
         if magic != GGUF_MAGIC:
             raise ValueError(f"Invalid GGUF magic in {file_path}: 0x{magic:08x}.")
         version = cursor.read_u32()
-        if (version & 0xFFFF) == 0:
-            raise ValueError(f"Unsupported non-native GGUF byte order in {file_path}.")
         if version not in _SUPPORTED_GGUF_VERSIONS:
             raise ValueError(f"Unsupported GGUF version {version} in {file_path}.")
 
@@ -424,18 +407,12 @@ def parse_gguf_header(path: str | Path, *, initial_chunk_bytes: int = _DEFAULT_P
         kv: dict[str, Any] = {}
         for _ in range(kv_count):
             key = cursor.read_str()
-            if key in kv:
-                raise ValueError(f"Duplicate GGUF metadata key {key!r} in {file_path}.")
             vtype = GGUFValueType(cursor.read_u32())
             kv[key] = cursor.read_value(vtype)
 
         raw_tensors: list[tuple[str, GGMLQuantizationType, tuple[int, ...], int]] = []
-        seen_names: set[str] = set()
         for _ in range(tensor_count):
             name = cursor.read_str()
-            if name in seen_names:
-                raise ValueError(f"Duplicate GGUF tensor name {name!r} in {file_path}.")
-            seen_names.add(name)
             n_dims = cursor.read_u32()
             dims = tuple(cursor.read_u64() for _ in range(n_dims))
             tensor_type = GGMLQuantizationType(cursor.read_u32())
@@ -443,8 +420,6 @@ def parse_gguf_header(path: str | Path, *, initial_chunk_bytes: int = _DEFAULT_P
             raw_tensors.append((name, tensor_type, dims, rel_offset))
 
         alignment = int(kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
-        if alignment <= 0 or (alignment & (alignment - 1)) != 0:
-            raise ValueError(f"Invalid GGUF general.alignment={alignment} in {file_path}.")
         data_offset = ((cursor.pos + alignment - 1) // alignment) * alignment
 
         tensors: list[GGUFTensorInfo] = []
@@ -452,11 +427,6 @@ def parse_gguf_header(path: str | Path, *, initial_chunk_bytes: int = _DEFAULT_P
         for name, tensor_type, dims, rel_offset in raw_tensors:
             n_elements = math.prod(dims) if dims else 1
             block_size, type_size = GGML_QUANT_SIZES[tensor_type]
-            if n_elements % block_size != 0:
-                raise ValueError(
-                    f"Tensor {name!r} has {n_elements} elements, "
-                    f"not divisible by {tensor_type.name} block size {block_size}."
-                )
             n_bytes = (n_elements * type_size) // block_size
             abs_offset = data_offset + rel_offset
             if abs_offset + n_bytes > file_size:
@@ -499,8 +469,6 @@ def _infer_vocab_size(header: GGUFHeader) -> int:
         return int(header.kv["qwen4exp.vocab_size"])
     tok_info = header.tensor_map.get("token_embd.weight")
     if tok_info is not None:
-        if len(tok_info.shape) != 2:
-            raise ValueError(f"Expected 2D token_embd.weight dims, got shape={tok_info.shape}.")
         return int(tok_info.shape[1])
     tokens = header.kv.get("tokenizer.ggml.tokens")
     if isinstance(tokens, Sequence) and not isinstance(tokens, (str, bytes)):
@@ -508,7 +476,7 @@ def _infer_vocab_size(header: GGUFHeader) -> int:
     raise ValueError("Unable to determine vocab_size from GGUF metadata or token_embd.weight.")
 
 
-def _parse_gguf_config(header: GGUFHeader) -> tuple[Qwen4Config, int]:
+def _parse_gguf_config(header: GGUFHeader) -> Qwen4Config:
     arch = _require_kv(header, "general.architecture")
     if arch != "qwen4exp":
         raise ValueError(f"Expected GGUF architecture 'qwen4exp', got {arch!r}.")
@@ -516,38 +484,24 @@ def _parse_gguf_config(header: GGUFHeader) -> tuple[Qwen4Config, int]:
     block_count = int(_require_kv(header, "qwen4exp.block_count"))
     n_mtp_layers = int(header.kv.get("qwen4exp.nextn_predict_layers", 0))
     num_hidden_layers = block_count - n_mtp_layers
-    if num_hidden_layers <= 0:
-        raise ValueError(f"Invalid layer count: block_count={block_count}, nextn_predict_layers={n_mtp_layers}.")
 
     max_position_embeddings = int(_require_kv(header, "qwen4exp.context_length"))
     hidden_size = int(_require_kv(header, "qwen4exp.embedding_length"))
     num_attention_heads = int(_require_kv(header, "qwen4exp.attention.head_count"))
     num_key_value_heads = int(_require_kv(header, "qwen4exp.attention.head_count_kv"))
     head_dim = int(_require_kv(header, "qwen4exp.attention.key_length"))
-    value_length = header.kv.get("qwen4exp.attention.value_length")
-    if value_length is not None and int(value_length) != head_dim:
-        raise ValueError(f"Mismatched key_length ({head_dim}) and value_length ({int(value_length)}).")
     rms_norm_eps = float(_require_kv(header, "qwen4exp.attention.layer_norm_rms_epsilon"))
 
     rotary_dim = int(_require_kv(header, "qwen4exp.rope.dimension_count"))
     partial_rotary_factor = rotary_dim / head_dim
-    if int(head_dim * partial_rotary_factor) != rotary_dim:
-        raise ValueError(f"rotary_dim={rotary_dim} is not exactly representable from head_dim={head_dim}.")
     rope_theta = float(_require_kv(header, "qwen4exp.rope.freq_base"))
     raw_sections = [int(v) for v in _require_kv(header, "qwen4exp.rope.dimension_sections")]
-    if len(raw_sections) < 3 or any(v != 0 for v in raw_sections[3:]):
-        raise ValueError(f"Unsupported qwen4exp.rope.dimension_sections: {raw_sections!r}.")
     mrope_section = (raw_sections[0], raw_sections[1], raw_sections[2])
 
     full_attention_interval = int(header.kv.get("qwen4exp.full_attention_interval", 4))
     recurrent_raw = header.kv.get("qwen4exp.attention.recurrent_layers")
     layer_types: list[str] | None = None
     if recurrent_raw is not None:
-        if len(recurrent_raw) < num_hidden_layers:
-            raise ValueError(
-                f"qwen4exp.attention.recurrent_layers length ({len(recurrent_raw)}) "
-                f"< num_hidden_layers ({num_hidden_layers})."
-            )
         layer_types = [
             "linear_attention" if bool(recurrent_raw[i]) else "indexed_attention"
             for i in range(num_hidden_layers)
@@ -569,11 +523,6 @@ def _parse_gguf_config(header: GGUFHeader) -> tuple[Qwen4Config, int]:
     ssm_inner_size = int(
         header.kv.get("qwen4exp.ssm.inner_size", linear_num_value_heads * linear_key_head_dim)
     )
-    if ssm_inner_size <= 0 or ssm_inner_size % linear_num_value_heads != 0:
-        raise ValueError(
-            f"qwen4exp.ssm.inner_size ({ssm_inner_size}) must be divisible by "
-            f"time_step_rank ({linear_num_value_heads})."
-        )
     linear_value_head_dim = ssm_inner_size // linear_num_value_heads
 
     hc_count = int(_require_kv(header, "qwen4exp.hyper_connection.count"))
@@ -583,26 +532,12 @@ def _parse_gguf_config(header: GGUFHeader) -> tuple[Qwen4Config, int]:
     indexer_head_dim = int(_require_kv(header, "qwen4exp.attention.indexer.key_length"))
     indexer_budget = int(_require_kv(header, "qwen4exp.attention.indexer.top_k"))
     compress_ratios_raw = header.kv.get("qwen4exp.attention.compress_ratios")
+    indexer_compress_ratio = 4
     if compress_ratios_raw is not None:
-        if len(compress_ratios_raw) < num_hidden_layers:
-            raise ValueError(
-                f"qwen4exp.attention.compress_ratios length ({len(compress_ratios_raw)}) "
-                f"< num_hidden_layers ({num_hidden_layers})."
-            )
-        qsa_ratios = {
-            int(compress_ratios_raw[i])
-            for i, lt in enumerate(resolved_layer_types)
-            if lt == "indexed_attention"
-        }
-        if qsa_ratios:
-            if len(qsa_ratios) != 1:
-                raise ValueError(f"Expected uniform QSA compress_ratio, got {sorted(qsa_ratios)}.")
-            indexer_compress_ratio = next(iter(qsa_ratios))
-        else:
-            positive = [int(v) for v in compress_ratios_raw if int(v) > 0]
-            indexer_compress_ratio = positive[0] if positive else 4
-    else:
-        indexer_compress_ratio = 4
+        # The ratio of the first Sparse-attention layer; they all share one.
+        per_layer = zip(compress_ratios_raw, resolved_layer_types, strict=False)  # the array also covers the MTP head
+        ratios = [int(v) for v, kind in per_layer if kind == "indexed_attention"]
+        indexer_compress_ratio = ratios[0] if ratios else 4
 
     num_experts = int(_require_kv(header, "qwen4exp.expert_count"))
     num_experts_per_tok = int(_require_kv(header, "qwen4exp.expert_used_count"))
@@ -684,14 +619,13 @@ def _parse_gguf_config(header: GGUFHeader) -> tuple[Qwen4Config, int]:
         ple_head_vocab_sizes=ple_head_vocab_sizes,
         ple_head_offsets=ple_head_offsets,
     )
-    return config, block_count
+    return config
 
 
 def load_config_from_gguf(source: str | Path | GGUFHeader) -> Qwen4Config:
     """Build a ``Qwen4Config`` from zero-mmap GGUF header metadata."""
     header = source if isinstance(source, GGUFHeader) else parse_gguf_header(source)
-    config, _ = _parse_gguf_config(header)
-    return config
+    return _parse_gguf_config(header)
 
 
 @dataclass(frozen=True)
@@ -717,25 +651,23 @@ class VRAMBudget:
         )
 
     def format_error(self, available_bytes: int) -> str:
-        def _mib(n: int) -> str:
-            return f"{n / (1024 * 1024):9.2f} MiB"
-
-        shortfall = self.total_bytes - available_bytes
-        rows = [
-            f"VRAM budget exceeded for max_seq_len={self.max_seq_len} (kv_dtype={self.kv_dtype}):",
-            f"  {'Item':<26} {'Bytes':>15} {'MiB':>13}",
-            "  " + "-" * 56,
-            f"  {'backbone_bytes':<26} {self.backbone_bytes:>15,d} {_mib(self.backbone_bytes)}",
-            f"  {'q5_fold_delta_bytes':<26} {self.q5_fold_delta_bytes:>15,d} {_mib(self.q5_fold_delta_bytes)}",
-            f"  {'recurrent_state_bytes':<26} {self.recurrent_state_bytes:>15,d} {_mib(self.recurrent_state_bytes)}",
-            f"  {'kv_cache_bytes':<26} {self.kv_cache_bytes:>15,d} {_mib(self.kv_cache_bytes)}",
-            f"  {'reserve_bytes':<26} {self.reserve_bytes:>15,d} {_mib(self.reserve_bytes)}",
-            "  " + "-" * 56,
-            f"  {'total_required_bytes':<26} {self.total_bytes:>15,d} {_mib(self.total_bytes)}",
-            f"  {'available_vram_bytes':<26} {available_bytes:>15,d} {_mib(available_bytes)}",
-            f"  {'shortfall_bytes':<26} {shortfall:>15,d} {_mib(shortfall)}",
+        items = (
+            "backbone_bytes",
+            "q5_fold_delta_bytes",
+            "recurrent_state_bytes",
+            "kv_cache_bytes",
+            "reserve_bytes",
+        )
+        rows = [(name, getattr(self, name)) for name in items]
+        rows += [
+            ("total_required_bytes", self.total_bytes),
+            ("available_vram_bytes", available_bytes),
+            ("shortfall_bytes", self.total_bytes - available_bytes),
         ]
-        return "\n".join(rows)
+        return "\n".join(
+            [f"VRAM budget exceeded for max_seq_len={self.max_seq_len} (kv_dtype={self.kv_dtype}):"]
+            + [f"  {name:<26} {n:>15,d} {n / (1024 * 1024):9.2f} MiB" for name, n in rows]
+        )
 
 
 class VRAMBudgetError(MemoryError):
@@ -915,13 +847,11 @@ def _read_tensor_payload(
     shape = info.torch_shape
 
     if info.tensor_type in _QUANT_GGML_TYPES:
-        if len(shape) != 2:
-            raise ValueError(f"Expected 2D quantized tensor for {info.name!r}, got shape={shape}.")
         raw_u8 = np.frombuffer(buf, dtype=np.uint8)
         if info.tensor_type == GGMLQuantizationType.Q5_0:
             folded = fold_q5_0_to_q8_0(raw_u8.reshape(shape[0], -1))
             return QuantTensor.from_raw(folded, QuantType.Q8_0, shape[0], shape[1])
-        return QuantTensor.from_raw(raw_u8, quant_type_from_ggml(int(info.tensor_type)), shape[0], shape[1])
+        return QuantTensor.from_raw(raw_u8, QuantType(int(info.tensor_type)), shape[0], shape[1])
 
     if info.tensor_type == GGMLQuantizationType.BF16:
         arr = np.frombuffer(buf, dtype=np.uint16).reshape(shape)
@@ -983,24 +913,15 @@ def _assign_weight(
     loaded_params: set[str],
 ) -> None:
     expected_shape = expected_shapes.get(param_name)
-    if expected_shape is None:
-        raise ValueError(f"Unexpected target model parameter {param_name!r}.")
-    if param_name in loaded_params:
-        raise ValueError(f"Duplicate assignment for parameter {param_name!r}.")
     if tuple(payload.shape) != expected_shape:
         raise ValueError(f"Shape mismatch for {param_name!r}: expected {expected_shape}, got {tuple(payload.shape)}.")
-
     mod_path, _, attr_name = param_name.rpartition(".")
     if isinstance(payload, QuantTensor):
-        if attr_name != "weight":
-            raise ValueError(f"Quantized payload only supported on '.weight' modules, got {param_name!r}.")
         parent_path, _, child_name = mod_path.rpartition(".")
-        parent_mod = modules[parent_path]
-        setattr(parent_mod, child_name, QuantLinear(payload.to(device=device)))
+        setattr(modules[parent_path], child_name, QuantLinear(payload.to(device=device)))
     else:
-        module = modules[mod_path]
         materialized = payload.to(device=device, dtype=target_dtype, copy=True).contiguous()
-        module.register_parameter(attr_name, nn.Parameter(materialized, requires_grad=False))
+        modules[mod_path].register_parameter(attr_name, nn.Parameter(materialized, requires_grad=False))
     loaded_params.add(param_name)
 
 
@@ -1096,27 +1017,13 @@ def _build_layer_expert_offsets(
     Zero-copy O_DIRECT reads need every Routed expert matrix to be a whole number of 4 KiB pages, so that
     every expert in the layer (and its gate, up and down matrices) starts at the same offset within a page.
     """
-    expected_keys = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
-    missing = [k for k in expected_keys if k not in layer_exps]
+    missing = sorted(_ROUTED_EXPERT_SUFFIXES - layer_exps.keys())
     if missing:
         raise ValueError(f"Layer {layer_idx} missing routed expert tensor(s): {missing}.")
-
     gate_info = layer_exps["ffn_gate_exps.weight"]
     up_info = layer_exps["ffn_up_exps.weight"]
     down_info = layer_exps["ffn_down_exps.weight"]
-
-    exp_gate_shape = (config.num_experts, config.moe_intermediate_size, config.hidden_size)
-    exp_down_shape = (config.num_experts, config.hidden_size, config.moe_intermediate_size)
-    if gate_info.torch_shape != exp_gate_shape or up_info.torch_shape != exp_gate_shape:
-        raise ValueError(
-            f"Layer {layer_idx} routed gate/up shape mismatch: {gate_info.torch_shape}, {up_info.torch_shape}."
-        )
-    if down_info.torch_shape != exp_down_shape:
-        raise ValueError(f"Layer {layer_idx} routed down shape mismatch: {down_info.torch_shape}.")
-
-    gate_qt = quant_type_from_ggml(int(gate_info.tensor_type))
-    up_qt = quant_type_from_ggml(int(up_info.tensor_type))
-    down_qt = quant_type_from_ggml(int(down_info.tensor_type))
+    gate_qt, up_qt, down_qt = (QuantType(int(info.tensor_type)) for info in (gate_info, up_info, down_info))
     if gate_qt != QuantType.Q4_0 or up_qt != QuantType.Q4_0:
         raise ValueError(f"Layer {layer_idx} routed gate/up must be Q4_0, got {gate_qt.name}/{up_qt.name}.")
     if down_qt not in (QuantType.Q4_0, QuantType.Q4_1):
@@ -1178,7 +1085,6 @@ def load_gguf(
     residency: bool = True,
     manifest: PinnedGGUFManifest | None = None,
     expected_sha256: str | None = None,
-    revision: str | None = None,
     verify: bool = True,
     cache_dir: str | Path | None = None,
     _verified_stat_token: tuple[int, int, int, int, str] | None = None,
@@ -1194,13 +1100,12 @@ def load_gguf(
         source,
         manifest=manifest,
         expected_sha256=expected_sha256,
-        revision=revision,
         verify=verify,
         cache_dir=cache_dir,
         _verified_stat_token=_verified_stat_token,
     )
     header = parse_gguf_header(path)
-    config, block_count = _parse_gguf_config(header)
+    config = _parse_gguf_config(header)
     budget = estimate_vram_budget(
         header, config, dtype=dtype, kv_dtype=kv_dtype, max_seq_len=max_seq_len, reserve_bytes=reserve_bytes
     )
@@ -1239,12 +1144,6 @@ def load_gguf(
         model.attach_block_reader(reader)
         for info in header.tensors:
             if info.name == "per_layer_token_embd.weight":
-                if not config.has_ple or len(config.ple_layer_indices) != 1:
-                    raise ValueError(
-                        "Found per_layer_token_embd.weight in GGUF, but config does not configure a single PLE layer."
-                    )
-                if len(info.torch_shape) != 2:
-                    raise ValueError(f"Expected 2D per_layer_token_embd.weight, got shape={info.torch_shape}.")
                 ple_idx = config.ple_layer_indices[0]
                 model.ple_tables[ple_idx].set_block_reader(
                     reader,
@@ -1256,6 +1155,8 @@ def load_gguf(
                 continue
 
             if info.name == "token_embd.weight":
+                if info.tensor_type in _QUANT_GGML_TYPES and info.tensor_type != GGMLQuantizationType.Q4_0:
+                    raise ValueError(f"A quantized token_embd.weight must be Q4_0, got {info.tensor_type.name}.")
                 tok_res = _read_tensor_payload(fd, info, dtype=dtype)
                 tok_weight: QuantTensor | torch.Tensor = (
                     tok_res if isinstance(tok_res, QuantTensor) else tok_res[0].clone()
@@ -1278,14 +1179,10 @@ def load_gguf(
             if not info.name.startswith("blk."):
                 raise ValueError(f"Unsupported GGUF tensor name: {info.name!r}.")
 
-            layer_str, sep, suffix = info.name[4:].partition(".")
-            if not sep or not layer_str.isdigit():
-                raise ValueError(f"Malformed GGUF block tensor name: {info.name!r}.")
+            layer_str, _, suffix = info.name[4:].partition(".")
             layer_idx = int(layer_str)
-            if config.num_hidden_layers <= layer_idx < block_count:
-                continue
-            if layer_idx >= block_count:
-                raise ValueError(f"GGUF tensor {info.name!r} has layer_idx={layer_idx} >= block_count={block_count}.")
+            if layer_idx >= config.num_hidden_layers:
+                continue  # the MTP head, which is not used (ADR-0003)
             if suffix in _ROUTED_EXPERT_SUFFIXES:
                 routed_expert_infos[layer_idx][suffix] = info
                 continue
@@ -1335,7 +1232,6 @@ def load_gguf(
                 f"first few: {missing_params[:5]}."
             )
 
-        expert_scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
         for layer_idx in range(config.num_hidden_layers):
             offsets, head_offset = _build_layer_expert_offsets(layer_idx, config, routed_expert_infos[layer_idx])
             model.expert_head_offsets[layer_idx] = head_offset
@@ -1344,7 +1240,6 @@ def load_gguf(
             cast(DecoderLayer, model.layers[layer_idx]).mlp.experts.set_streaming(
                 reader,
                 offsets,
-                scratch=expert_scratch,
                 stats_callback=model._record_nvme_read,
             )
 
@@ -1355,9 +1250,6 @@ def load_gguf(
                 )
 
         model.rotary_emb.to(device=target_device)
-        meta_leftovers = [name for name, p in model.named_parameters() if p.is_meta]
-        if meta_leftovers:
-            raise RuntimeError(f"Unmaterialized meta parameters after load: {meta_leftovers[:5]}.")
         return model.eval()
     except BaseException:
         reader.close()

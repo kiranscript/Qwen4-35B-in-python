@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .quant import GPU_QUANT_TYPES, PAGE_BYTES, ExpertSlotLayout, QuantTensor, QuantType
+from .quant import ExpertSlotLayout, QuantTensor, QuantType
 
 
 @triton.jit
@@ -408,11 +408,15 @@ def _quant_q6_k_gemm_kernel(
     tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
 
 
-def _resolve_out_dtype(x: torch.Tensor, out_dtype: torch.dtype | None) -> torch.dtype:
-    target = x.dtype if out_dtype is None else out_dtype
-    if target not in (torch.bfloat16, torch.float16, torch.float32):
-        raise ValueError(f"Unsupported output dtype: {target}. Expected bfloat16, float16, or float32.")
-    return target
+# Per format: the one-row kernel, the many-rows kernel, and the constants each takes besides its block sizes.
+_Q4_0 = {"IS_Q4_1": False}
+_Q4_1 = {"IS_Q4_1": True}
+_LINEAR_KERNELS = {
+    QuantType.Q4_0: (_quant_q4_gemv_kernel, {**_Q4_0, "BLOCKS_K": 4}, _quant_q4_gemm_kernel, _Q4_0),
+    QuantType.Q4_1: (_quant_q4_gemv_kernel, {**_Q4_1, "BLOCKS_K": 4}, _quant_q4_gemm_kernel, _Q4_1),
+    QuantType.Q8_0: (_quant_q8_0_gemv_kernel, {"BLOCKS_K": 4}, _quant_q8_0_gemm_kernel, {}),
+    QuantType.Q6_K: (_quant_q6_k_gemv_kernel, {}, _quant_q6_k_gemm_kernel, {}),
+}
 
 
 def triton_quant_linear(
@@ -422,123 +426,19 @@ def triton_quant_linear(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Compute ``x @ W^T`` on CUDA using Triton quantized kernels with ``FP32`` accumulation."""
-    if not x.is_cuda:
-        raise ValueError(f"triton_quant_linear requires CUDA activations, got device={x.device}.")
-    if w.device != x.device:
-        raise ValueError(f"Device mismatch: x is on {x.device}, weight is on {w.device}.")
-    if w.quant_type == QuantType.Q5_0:
-        raise ValueError("Q5_0 weights must be folded into Q8_0 via fold_q5_0_to_q8_0 before GPU execution.")
-    if w.quant_type not in GPU_QUANT_TYPES:
-        raise ValueError(f"Unsupported GPU quant_type: {w.quant_type!r}.")
-    if x.ndim < 1 or int(x.shape[-1]) != w.in_features:
-        raise ValueError(f"Expected x.shape[-1] == {w.in_features}, got shape {tuple(x.shape)}.")
-
-    target_dtype = _resolve_out_dtype(x, out_dtype)
-    lead_shape = tuple(int(d) for d in x.shape[:-1])
+    lead_shape = x.shape[:-1]
     x_2d = x.reshape(-1, w.in_features).contiguous()
-    m = int(x_2d.shape[0])
-    n = w.out_features
-    k = w.in_features
-
-    out_2d = torch.empty((m, n), dtype=target_dtype, device=x.device)
-    if m == 0:
-        return out_2d.reshape(*lead_shape, n)
-
-    if w.quant_type in (QuantType.Q4_0, QuantType.Q4_1):
-        is_q4_1 = w.quant_type == QuantType.Q4_1
-        if m == 1:
-            block_n = 8
-            grid_gemv = (triton.cdiv(n, block_n),)
-            _quant_q4_gemv_kernel[grid_gemv](
-                x_2d,
-                w.data,
-                out_2d,
-                n,
-                k,
-                w.bytes_per_row,
-                IS_Q4_1=is_q4_1,
-                BLOCK_N=block_n,
-                BLOCKS_K=4,
-            )
-        else:
-            block_m, block_n = 16, 32
-            grid_gemm = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
-            _quant_q4_gemm_kernel[grid_gemm](
-                x_2d,
-                w.data,
-                out_2d,
-                m,
-                n,
-                k,
-                x_2d.stride(0),
-                w.bytes_per_row,
-                out_2d.stride(0),
-                IS_Q4_1=is_q4_1,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-            )
-        return out_2d.reshape(*lead_shape, n)
-
-    if w.quant_type == QuantType.Q8_0:
-        if m == 1:
-            block_n = 8
-            _quant_q8_0_gemv_kernel[(triton.cdiv(n, block_n),)](
-                x_2d,
-                w.data,
-                out_2d,
-                n,
-                k,
-                w.bytes_per_row,
-                BLOCK_N=block_n,
-                BLOCKS_K=4,
-            )
-        else:
-            block_m, block_n = 16, 32
-            _quant_q8_0_gemm_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
-                x_2d,
-                w.data,
-                out_2d,
-                m,
-                n,
-                k,
-                x_2d.stride(0),
-                w.bytes_per_row,
-                out_2d.stride(0),
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-            )
-        return out_2d.reshape(*lead_shape, n)
-
-    if w.quant_type == QuantType.Q6_K:
-        if m == 1:
-            block_n = 8
-            _quant_q6_k_gemv_kernel[(triton.cdiv(n, block_n),)](
-                x_2d,
-                w.data,
-                out_2d,
-                n,
-                k,
-                w.bytes_per_row,
-                BLOCK_N=block_n,
-            )
-        else:
-            block_m, block_n = 16, 32
-            _quant_q6_k_gemm_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
-                x_2d,
-                w.data,
-                out_2d,
-                m,
-                n,
-                k,
-                x_2d.stride(0),
-                w.bytes_per_row,
-                out_2d.stride(0),
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-            )
-        return out_2d.reshape(*lead_shape, n)
-
-    raise ValueError(f"Unsupported GPU quant_type: {w.quant_type!r}.")
+    m, n, k = x_2d.shape[0], w.out_features, w.in_features
+    out_2d = torch.empty((m, n), dtype=x.dtype if out_dtype is None else out_dtype, device=x.device)
+    gemv, gemv_args, gemm, gemm_args = _LINEAR_KERNELS[w.quant_type]
+    if m == 1:
+        gemv[(triton.cdiv(n, 8),)](x_2d, w.data, out_2d, n, k, w.bytes_per_row, BLOCK_N=8, **gemv_args)
+    elif m:
+        gemm[(triton.cdiv(m, 16), triton.cdiv(n, 32))](
+            x_2d, w.data, out_2d, m, n, k, x_2d.stride(0), w.bytes_per_row, out_2d.stride(0),
+            BLOCK_M=16, BLOCK_N=32, **gemm_args,
+        )  # fmt: skip
+    return out_2d.reshape(*lead_shape, n)
 
 
 @triton.jit
@@ -590,13 +490,6 @@ def triton_deltanet_scan(
     """
     steps, heads, dim_k = q.shape
     dim_v = v.shape[-1]
-    inputs = (q, k, v, log_decay, beta, state)
-    if any(not t.is_cuda or t.dtype != torch.float32 for t in inputs):
-        raise ValueError("DeltaNet scan expects float32 CUDA tensors.")
-    if k.shape != q.shape or v.shape[:2] != (steps, heads) or state.shape != (heads, dim_k, dim_v):
-        raise ValueError("DeltaNet scan shapes do not agree.")
-    if log_decay.shape != (steps, heads) or beta.shape != (steps, heads) or not state.is_contiguous():
-        raise ValueError("Expected one decay and beta per step and head, and a contiguous state.")
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     block_v = 16
     _deltanet_scan_kernel[(heads, triton.cdiv(dim_v, block_v))](
@@ -621,13 +514,10 @@ def triton_deltanet_scan(
 def _indexed_expert_matvec(
     x: tl.tensor,
     bank: tl.tensor,
-    staging: tl.tensor,
     slots: tl.tensor,
     weights: tl.tensor,
     out: tl.tensor,
-    bank_count: tl.tensor,
     bank_stride: tl.tensor,
-    staging_stride: tl.tensor,
     head: tl.tensor,
     HIDDEN: tl.constexpr,
     INTERMEDIATE: tl.constexpr,
@@ -639,12 +529,7 @@ def _indexed_expert_matvec(
     BLOCK_N: tl.constexpr,
 ) -> None:
     route = tl.program_id(1)
-    slot = tl.load(slots + route).to(tl.int64)
-    if slot < bank_count:
-        base = bank + slot * bank_stride
-    else:
-        base = staging + (slot - bank_count) * staging_stride
-    base += head
+    base = bank + tl.load(slots + route).to(tl.int64) * bank_stride + head
 
     rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     if DOWN:
@@ -661,7 +546,6 @@ def _indexed_expert_matvec(
 def triton_moe_decode(
     x: torch.Tensor,
     bank: torch.Tensor,
-    staging: torch.Tensor,
     slot_ids: torch.Tensor,
     route_weights: torch.Tensor,
     layout: ExpertSlotLayout,
@@ -670,34 +554,15 @@ def triton_moe_decode(
     head_offset: int = 0,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Return one token's float64-accumulated routed sum. Slot IDs address bank rows followed by staging rows.
+    """Return one token's float64-accumulated routed sum.
 
-    Each pool is a 2D uint8 tensor with one packed Expert slot per row. Pass the down format and the head offset
-    (the matrices' offset within their page on disk, see ``ExpertSlotLayout``) of the current layer. Either pool
-    may have zero rows.
+    ``bank`` is a 2D uint8 tensor with one packed Expert slot per row, and ``slot_ids`` picks the rows. Pass the down
+    format and the head offset (the matrices' offset within their page on disk, see ``ExpertSlotLayout``) of the
+    current layer.
     """
-    if not 0 <= head_offset < PAGE_BYTES:
-        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     h, i = layout.hidden_size, layout.intermediate_size
-    down_row = layout.down_row_bytes(down_quant_type)
-    if not x.is_cuda or x.shape != (h,) or not x.is_floating_point():
-        raise ValueError("Expected one floating-point CUDA token matching the layout's hidden size.")
-    for pool in (bank, staging):
-        if pool.device != x.device or pool.dtype != torch.uint8 or pool.ndim != 2:
-            raise ValueError("Expected a 2D uint8 slot pool on the activation device.")
-        if pool.shape[1] != layout.slot_bytes or pool.stride(1) != 1:
-            raise ValueError("Pool rows must contain contiguous bytes matching the slot layout.")
-    if slot_ids.ndim != 1 or slot_ids.shape != route_weights.shape:
-        raise ValueError("Expected one slot ID and weight per route.")
-    if slot_ids.device != x.device or route_weights.device != x.device:
-        raise ValueError("Slot IDs and weights must be on the activation device.")
-    if slot_ids.dtype not in (torch.int32, torch.int64) or not route_weights.is_floating_point():
-        raise ValueError("Expected integer slot IDs and floating-point route weights.")
     routes = slot_ids.numel()
-    if not routes:
-        return torch.zeros_like(x, dtype=out_dtype)
     slots = slot_ids.contiguous()
-    torch._assert_async(((slots >= 0) & (slots < len(bank) + len(staging))).all(), "Expert slot ID out of range.")
     weights = route_weights.float().contiguous()
     hidden = torch.empty((routes, i), device=x.device, dtype=torch.float32)
     weighted = torch.empty((routes, h), device=x.device, dtype=torch.float32)
@@ -705,41 +570,21 @@ def triton_moe_decode(
         _indexed_expert_matvec[(triton.cdiv(dst.shape[1], 8), routes)](
             activations,
             bank,
-            staging,
             slots,
             weights,
             dst,
-            len(bank),
             bank.stride(0),
-            staging.stride(0),
             head_offset,
             h,
             i,
             layout.up_offset,
             layout.down_offset,
-            down_row,
+            layout.down_row_bytes(down_quant_type),
             down_quant_type == QuantType.Q4_1,
             down,
             8,
         )
     return weighted.double().sum(dim=0).to(out_dtype)
-
-
-@triton.jit
-def _prefill_slot_base(
-    bank: tl.tensor,
-    staging: tl.tensor,
-    slot: tl.tensor,
-    bank_count: tl.tensor,
-    bank_stride: tl.tensor,
-    staging_stride: tl.tensor,
-    head: tl.tensor,
-) -> tl.tensor:
-    if slot < bank_count:
-        base = bank + slot * bank_stride
-    else:
-        base = staging + (slot - bank_count) * staging_stride
-    return base + head
 
 
 @triton.jit
@@ -764,13 +609,10 @@ def _prefill_dequant_q4(
 def _prefill_gate_up_kernel(
     x: tl.tensor,
     bank: tl.tensor,
-    staging: tl.tensor,
     tiles: tl.tensor,
     route_ids: tl.tensor,
     hidden: tl.tensor,
-    bank_count: tl.tensor,
     bank_stride: tl.tensor,
-    staging_stride: tl.tensor,
     x_stride: tl.tensor,
     head: tl.tensor,
     HIDDEN: tl.constexpr,
@@ -785,7 +627,7 @@ def _prefill_gate_up_kernel(
     slot = tl.load(tiles + tile * 3).to(tl.int64)
     row0 = tl.load(tiles + tile * 3 + 1)
     rows = tl.load(tiles + tile * 3 + 2)
-    base = _prefill_slot_base(bank, staging, slot, bank_count, bank_stride, staging_stride, head)
+    base = bank + slot * bank_stride + head
 
     m_offs = tl.arange(0, BLOCK_M)
     m_mask = m_offs < rows
@@ -815,13 +657,10 @@ def _prefill_gate_up_kernel(
 def _prefill_down_kernel(
     hidden: tl.tensor,
     bank: tl.tensor,
-    staging: tl.tensor,
     tiles: tl.tensor,
     route_weights: tl.tensor,
     routed: tl.tensor,
-    bank_count: tl.tensor,
     bank_stride: tl.tensor,
-    staging_stride: tl.tensor,
     head: tl.tensor,
     HIDDEN: tl.constexpr,
     INTERMEDIATE: tl.constexpr,
@@ -836,7 +675,7 @@ def _prefill_down_kernel(
     slot = tl.load(tiles + tile * 3).to(tl.int64)
     row0 = tl.load(tiles + tile * 3 + 1)
     rows = tl.load(tiles + tile * 3 + 2)
-    base = _prefill_slot_base(bank, staging, slot, bank_count, bank_stride, staging_stride, head) + DOWN_OFFSET
+    base = bank + slot * bank_stride + head + DOWN_OFFSET
 
     m_offs = tl.arange(0, BLOCK_M)
     m_mask = m_offs < rows
@@ -886,7 +725,6 @@ PREFILL_BLOCK_N = 64
 def triton_moe_prefill(
     x: torch.Tensor,
     bank: torch.Tensor,
-    staging: torch.Tensor,
     slot_ids: Sequence[int],
     route_counts: Sequence[int],
     route_ids: torch.Tensor,
@@ -901,30 +739,13 @@ def triton_moe_prefill(
 ) -> torch.Tensor:
     """Run several experts over the tokens routed to them, in one indexed launch per matrix, and sum per token.
 
-    ``slot_ids[e]`` is expert ``e``'s slot (bank rows first, then staging rows, as in :func:`triton_moe_decode`) and
+    ``slot_ids[e]`` is expert ``e``'s row of ``bank`` (as in :func:`triton_moe_decode`) and
     ``route_counts[e]`` how many routes it serves. ``route_ids`` and ``route_weights`` hold those routes grouped
     by expert in that order; a route ID is ``token * top_k + k`` for the token's k-th choice. The routed sum is
     accumulated in float64, per token in route order, and added into ``out`` when given.
     """
-    if not 0 <= head_offset < PAGE_BYTES:
-        raise ValueError(f"head_offset must be in [0, {PAGE_BYTES}), got {head_offset}.")
     h, i = layout.hidden_size, layout.intermediate_size
-    if not x.is_cuda or x.ndim != 2 or x.shape[1] != h or not x.is_floating_point() or x.stride(1) != 1:
-        raise ValueError("Expected a floating-point CUDA matrix of tokens matching the layout's hidden size.")
-    for pool in (bank, staging):
-        if pool.device != x.device or pool.dtype != torch.uint8 or pool.ndim != 2:
-            raise ValueError("Expected a 2D uint8 slot pool on the activation device.")
-        if pool.shape[1] != layout.slot_bytes or pool.stride(1) != 1:
-            raise ValueError("Pool rows must contain contiguous bytes matching the slot layout.")
     routes = sum(route_counts)
-    if len(slot_ids) != len(route_counts) or route_ids.shape != (routes,) or route_weights.shape != (routes,):
-        raise ValueError("Expected one slot ID and route count per expert, and one route ID and weight per route.")
-    if route_ids.dtype != torch.int32 or not route_weights.is_floating_point():
-        raise ValueError("Expected int32 route IDs and floating-point route weights.")
-    if any(t.device != x.device for t in (route_ids, route_weights)):
-        raise ValueError("Route IDs and weights must be on the activation device.")
-    if any(not 0 <= slot < len(bank) + len(staging) for slot in slot_ids):
-        raise ValueError("Expert slot ID out of range.")
     result = torch.zeros(x.shape, dtype=torch.float64, device=x.device) if out is None else out
     if routes:
         tiles, start = [], 0
@@ -940,13 +761,12 @@ def triton_moe_prefill(
         routed = torch.empty((routes, h), dtype=torch.float32, device=x.device)
         route_of = torch.full((x.shape[0] * top_k,), -1, dtype=torch.int32, device=x.device)
         route_of[route_ids.long()] = torch.arange(routes, dtype=torch.int32, device=x.device)
-        strides = (len(bank), bank.stride(0), staging.stride(0))
         _prefill_gate_up_kernel[(triton.cdiv(i, PREFILL_BLOCK_N), len(tiles))](
-            x, bank, staging, tile_table, route_ids, hidden, *strides, x.stride(0), head_offset,
+            x, bank, tile_table, route_ids, hidden, bank.stride(0), x.stride(0), head_offset,
             h, i, layout.up_offset, top_k, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
         )  # fmt: skip
         _prefill_down_kernel[(triton.cdiv(h, PREFILL_BLOCK_N), len(tiles))](
-            hidden, bank, staging, tile_table, weights, routed, *strides, head_offset,
+            hidden, bank, tile_table, weights, routed, bank.stride(0), head_offset,
             h, i, layout.down_offset, layout.down_row_bytes(down_quant_type),
             down_quant_type == QuantType.Q4_1, PREFILL_BLOCK_M, PREFILL_BLOCK_N,
         )  # fmt: skip

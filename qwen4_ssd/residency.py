@@ -59,39 +59,13 @@ def _always_done() -> bool:
 
 
 def _read_meminfo_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> tuple[int, int]:
-    """Return ``(avail_bytes, total_bytes)`` parsed from Linux ``/proc/meminfo``."""
-    mem_avail_kb: int | None = None
-    mem_free_kb: int | None = None
-    mem_total_kb = 0
+    """Return ``(MemAvailable, MemTotal)`` in bytes from Linux ``/proc/meminfo``, or zeros if it can't be read."""
     try:
-        text = Path(proc_meminfo).read_text(encoding="utf-8")
+        lines = Path(proc_meminfo).read_text(encoding="utf-8").splitlines()
     except OSError:
         return 0, 0
-    for line in text.splitlines():
-        if line.startswith("MemTotal:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                mem_total_kb = int(parts[1])
-        elif line.startswith("MemAvailable:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                mem_avail_kb = int(parts[1])
-        elif line.startswith("MemFree:") and mem_free_kb is None:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                mem_free_kb = int(parts[1])
-    chosen_kb = mem_avail_kb if mem_avail_kb is not None else (mem_free_kb or 0)
-    return chosen_kb * 1024, mem_total_kb * 1024
-
-
-def available_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
-    """Return Linux ``MemAvailable`` bytes from ``/proc/meminfo`` (or ``MemFree`` fallback)."""
-    return _read_meminfo_bytes(proc_meminfo)[0]
-
-
-def total_host_ram_bytes(proc_meminfo: Path | str = "/proc/meminfo") -> int:
-    """Return Linux ``MemTotal`` bytes from ``/proc/meminfo``."""
-    return _read_meminfo_bytes(proc_meminfo)[1]
+    kib = {name: int(rest.split()[0]) for name, _, rest in (line.partition(":") for line in lines) if rest.strip()}
+    return kib.get("MemAvailable", kib.get("MemFree", 0)) * 1024, kib.get("MemTotal", 0) * 1024
 
 
 def cgroup_memory_max_bytes(
@@ -258,19 +232,16 @@ class ResidencyManager:
             intermediate_size=config.moe_intermediate_size,
             down_max_quant_type=down_max_qt,
         )
-        self.head_offsets = self._head_offsets(config, expert_offsets, self.layout)
+        # Where each layer's expert matrices start within a page of the GGUF (the loader checks they all agree).
+        self.head_offsets = {
+            layer: expert_offsets[(layer, 0)].gate_offset % PAGE_SIZE for layer in range(config.num_hidden_layers)
+        }
         slot_bytes = self.layout.slot_bytes
         routes = config.num_experts_per_tok
         total_experts = config.num_hidden_layers * config.num_experts
 
-        if staging_slots is None:
-            resolved_staging = max(2 * routes, 16)
-        elif staging_slots < routes:
-            raise ValueError(f"staging_slots ({staging_slots}) must be >= num_experts_per_tok ({routes}).")
-        else:
-            resolved_staging = staging_slots
-        self.staging_slots = resolved_staging
-        staging_bytes = resolved_staging * slot_bytes
+        self.staging_slots = max(2 * routes, 16) if staging_slots is None else staging_slots
+        staging_bytes = self.staging_slots * slot_bytes
 
         # A decoded layer's misses each need a Spare slot, so fewer than one route's worth would stall decoding.
         self.spare_slots = DEFAULT_SPARE_SLOTS_PER_ROUTE * routes if spare_slots is None else spare_slots
@@ -293,15 +264,16 @@ class ResidencyManager:
 
         # Prefill streams NVMe reads through one host landing area (``staging_slots`` slots); decoding reads straight
         # into the RAM tier, which therefore never has fewer slots than one route needs.
-        landing_slots = max(resolved_staging, 1)
+        landing_slots = self.staging_slots
         if ram_cache_mb is not None:
             requested_ram = int(ram_cache_mb * 1024 * 1024) // slot_bytes
         else:
             overhead = ram_reserve_bytes + landing_slots * slot_bytes
             if ram_budget_bytes is None:
+                available, total = _read_meminfo_bytes()
                 usable_ram = default_ram_tier_budget_bytes(
-                    available_bytes=available_host_ram_bytes(),
-                    total_bytes=total_host_ram_bytes(),
+                    available_bytes=available,
+                    total_bytes=total,
                     cgroup_max_bytes=cgroup_memory_max_bytes(),
                     overhead_bytes=overhead,
                 )
@@ -470,36 +442,6 @@ class ResidencyManager:
         self._demote(evicted, slot)
         return slot
 
-    @staticmethod
-    def _head_offsets(
-        config: Qwen4Config, expert_offsets: dict[ExpertKey, ExpertOffset], layout: ExpertSlotLayout
-    ) -> dict[int, int]:
-        """Each layer's head offset: where its matrices start within a page of the GGUF (see ``ExpertSlotLayout``).
-
-        Every expert in a layer, and its gate, up and down matrices, must share it, and each matrix must fit in its
-        region of an Expert slot once read from the page it starts in. The loader guarantees both for a real GGUF.
-        """
-        heads: dict[int, int] = {}
-        for layer in range(config.num_hidden_layers):
-            head = expert_offsets[(layer, 0)].gate_offset % PAGE_SIZE
-            for expert in range(config.num_experts):
-                loc = expert_offsets[(layer, expert)]
-                if {loc.gate_offset % PAGE_SIZE, loc.up_offset % PAGE_SIZE, loc.down_offset % PAGE_SIZE} != {head}:
-                    raise ValueError(
-                        f"Layer {layer} expert {expert} does not start at byte {head} of a {PAGE_SIZE}-byte page "
-                        f"like the layer's other expert matrices."
-                    )
-            loc = expert_offsets[(layer, 0)]
-            for nbytes, region_start, region_end in (
-                (loc.gate_bytes, layout.gate_offset, layout.up_offset),
-                (loc.up_bytes, layout.up_offset, layout.down_offset),
-                (loc.down_bytes, layout.down_offset, layout.slot_bytes),
-            ):
-                if head + nbytes > region_end - region_start:
-                    raise ValueError(f"Layer {layer}'s expert matrices do not fit an Expert slot region.")
-            heads[layer] = head
-        return heads
-
     def _expert_reads(self, key: ExpertKey, dst_slot: torch.Tensor) -> tuple[list[tuple[int, int, int]], int]:
         """The reads that fill ``dst_slot`` with one expert straight from disk, and the bytes of expert they carry.
 
@@ -644,8 +586,7 @@ class ResidencyManager:
             else:
                 self.nvme_misses += 1
                 taken = self._ram_take(key, may_wait=True)
-                if taken is None:
-                    raise RuntimeError("The RAM tier has no free slot to read an expert into.")
+                assert taken is not None  # the tier has at least one route's worth of slots
                 ram_slot = taken
                 reads[key] = ram_slot
                 self._pin(ram_slot)
@@ -714,9 +655,8 @@ class ResidencyManager:
         """Add to ``out`` what the experts in rows ``slots`` of ``pool`` give the routes grouped under them."""
         from .kernels import triton_moe_prefill
 
-        no_slots = pool[:0]
         triton_moe_prefill(
-            x, pool, no_slots, slots, counts, route_ids, route_weights, self.layout, down_quant_type,
+            x, pool, slots, counts, route_ids, route_weights, self.layout, down_quant_type,
             top_k=top_k, head_offset=head_offset, out=out,
         )  # fmt: skip
 
@@ -784,9 +724,6 @@ class ResidencyManager:
         down_quant_type: QuantType,
     ) -> torch.Tensor:
         """Execute Conveyor prefill for one layer chunk across VRAM bank, RAM tier, and NVMe."""
-        if hidden_states.shape[0] == 0:
-            return torch.empty_like(hidden_states)
-
         if layer_idx == 0:
             self._advance_clock()
         self.admit_decode()
