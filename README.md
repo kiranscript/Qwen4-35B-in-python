@@ -67,11 +67,15 @@ Generate text. The first run downloads the 32 GB model:
 uv run qwen4-ssd generate -p "Explain in three sentences why the sky is blue." --no-thinking
 ```
 
-Leave out `-p` to start a chat. In a chat, `/reset` clears the conversation and `/exit` quits.
+Chat over several turns. In a chat, `/reset` clears the conversation and `/exit` quits:
+
+```bash
+uv run qwen4-ssd chat
+```
 
 ## Options
 
-Common options for `qwen4-ssd generate`:
+Common options for `qwen4-ssd generate` and `chat`:
 
 | Option | Default | Description |
 |---|---|---|

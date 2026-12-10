@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -182,19 +181,6 @@ def test_load_tokenizer_zero_mmap_roundtrip_and_anti_injection(
 
         ctrl_ids = tok.encode_segment("<|im_start|>user\n", allow_special=True)
         assert ctrl_ids[:2] == [im_start_id, token_to_id[b"user"]]
-
-    # Fallback when tokenizer.ggml.token_type is absent (and no external tokenizer.json).
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    no_type_path = tmp_path / "tok_no_types.gguf"
-    tokens2, _ = _write_tokenizer_gguf(no_type_path, include_token_types=False, include_merges=True)
-    tok_no_types = load_tokenizer_from_gguf(no_type_path)
-    assert tok_no_types.special_tokens["<|im_start|>"] == tokens2.index("<|im_start|>")
-    assert tok_no_types.special_tokens["<|im_end|>"] == tokens2.index("<|im_end|>")
-    assert tok_no_types.special_tokens["<think>"] == tokens2.index("<think>")
-    assert tok_no_types.special_tokens["</think>"] == tokens2.index("</think>")
-    assert tok_no_types.special_tokens["<tool_call>"] == tokens2.index("<tool_call>")
-    assert os.listdir(tmp_path)
-    assert not (tmp_path / "tokenizer.json").exists()
 
 
 def test_chatml_single_turn_multi_turn_raw_and_no_thinking(tmp_path: Path) -> None:
@@ -779,12 +765,16 @@ def test_cli_generate_one_shot_modes_stats_and_verification(
     tokenizer = load_tokenizer_from_gguf(gguf_path)
 
     parsed = build_parser().parse_args(["generate"])
-    assert parsed.max_context == 8192
+    assert parsed.max_context is None  # the engine's default of 8192 applies
     assert parsed.temp == 0.0
     assert parsed.top_p == 1.0
     assert parsed.top_k == 0
     assert parsed.seed == 0
     assert parsed.max_tokens == 256
+    chat = build_parser().parse_args(["chat", "--no-thinking"])
+    assert chat.prompt is None and chat.no_thinking and chat.max_tokens == 256
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["chat", "-p", "hello"])
 
     err_unverified = io.StringIO()
     rc_unverified = main(

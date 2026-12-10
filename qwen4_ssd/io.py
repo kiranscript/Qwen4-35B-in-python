@@ -1,7 +1,7 @@
 """O_DIRECT reads through a small C io_uring reader (ADR-0002).
 
 Routed experts are read with :meth:`BlockReader.submit`: page-aligned reads straight into caller-owned page-aligned
-memory, with no copy. Everything else (PLE table rows, tensors read by the eager path, the SSD probe) goes through
+memory, with no copy. Everything else (PLE table rows, the tests' eager reference, the SSD probe) goes through
 :meth:`BlockReader.read_batch`, which reads unaligned ranges through a page-aligned bounce buffer.
 
 ``gcc`` is required: the reader is a ~150-line C file compiled on first use and cached.
@@ -17,7 +17,6 @@ import os
 import platform
 import shutil
 import subprocess
-import sys
 import threading
 import uuid
 from collections.abc import Sequence
@@ -101,33 +100,11 @@ def align_range(offset: int, length: int) -> tuple[int, int, int, int]:
 class AlignedBuffer:
     """Page-aligned storage. Views retain the allocation even after the owner closes."""
 
-    def __init__(self, size: int, *, pin_memory: bool = False) -> None:
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            raise ValueError(f"AlignedBuffer size must be a non-negative int, got {size!r}.")
+    def __init__(self, size: int) -> None:
         self.size = size
         self.capacity = (max(size, 1) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
         self.closed = False
-        self.pinned = pin_memory
-        self._view: memoryview
-        if pin_memory:
-            import torch
-
-            from .pinned import pinned_empty
-
-            if torch.cuda.is_available():
-                self._view = memoryview(pinned_empty(size).numpy())
-                return
-
-        backing = mmap.mmap(-1, self.capacity)
-        if pin_memory:
-            # CPU-only hosts have no CUDA allocator. Lock these anonymous pages until unmap.
-            ptr = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-            libc = ctypes.CDLL(None, use_errno=True)
-            if libc.mlock(ctypes.c_void_p(ptr), ctypes.c_size_t(self.capacity)) != 0:
-                err = ctypes.get_errno()
-                backing.close()
-                raise OSError(err, f"Cannot pin {self.capacity} bytes: {os.strerror(err)}")
-        self._view = memoryview(backing)[:size]
+        self._view = memoryview(mmap.mmap(-1, self.capacity))[:size]
 
     @property
     def address(self) -> int:
@@ -138,12 +115,6 @@ class AlignedBuffer:
         if self.closed:
             raise ValueError("AlignedBuffer is closed.")
         return self._view[:]
-
-    def as_tensor(self) -> Any:
-        """Return a uint8 tensor sharing the host allocation."""
-        import torch
-
-        return torch.frombuffer(self.view, dtype=torch.uint8) if self.size else torch.empty(0, dtype=torch.uint8)
 
     def close(self) -> None:
         if not self.closed:
@@ -158,21 +129,9 @@ class AlignedBuffer:
 
 
 def _as_writable_buffer(dst: Any) -> memoryview:
-    if isinstance(dst, AlignedBuffer):
-        return dst.view
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and isinstance(dst, torch_mod.Tensor):
-        if dst.device.type != "cpu":
-            raise ValueError(f"Destination torch.Tensor must be on CPU, got {dst.device}.")
-        if not dst.is_contiguous():
-            raise ValueError("Destination torch.Tensor must be contiguous.")
-        np_view = dst.detach().reshape(-1).view(torch_mod.uint8).numpy()
-        return memoryview(np_view).cast("B")
-    mv = memoryview(dst)
+    mv = dst.view if isinstance(dst, AlignedBuffer) else memoryview(dst)
     if mv.readonly:
         raise TypeError("Destination buffer must be writable.")
-    if not mv.c_contiguous:
-        raise ValueError("Destination buffer must be C-contiguous.")
     return mv.cast("B")
 
 
@@ -271,11 +230,7 @@ class BlockReader:
         return rc
 
     def _prepare(self, request: ReadRequest, index: int) -> _Read:
-        if len(request) not in (2, 3):
-            raise ValueError("A read request needs offset, length and optionally a destination.")
         offset, length = request[:2]
-        if any(type(n) is not int or n < 0 for n in (offset, length)):
-            raise ValueError("Read offset and length must be non-negative integers.")
         if offset + length > self.file_size:
             raise EOFError(f"Read [{offset}, {offset + length}) exceeds file size {self.file_size}.")
         dst = _as_writable_buffer(request[2]) if len(request) == 3 else None
@@ -331,10 +286,6 @@ class BlockReader:
         result = self.read_batch([(offset, length)])[0]
         assert isinstance(result, bytes)
         return result
-
-    def read_into(self, offset: int, length: int, dst: Any) -> int:
-        self.read_batch([(offset, length, dst)])
-        return length
 
     def close(self) -> None:
         if self.closed:

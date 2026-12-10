@@ -14,7 +14,7 @@ from qwen4_ssd.io import ReadRequest, ReadResult, open_block_reader
 from qwen4_ssd.model import CPUTokenEmbedding, DecoderLayer, ExpertOffset, PLETable
 from qwen4_ssd.quant import QuantTensor, QuantType
 from qwen4_ssd.residency import ResidencyManager
-from tests.eager_reference import eager, ref_moe
+from tests.eager_reference import eager, ref_moe, set_ple_table
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -71,7 +71,7 @@ def test_conveyor_prefill_matches_single_shot_and_return_last_only(device: str) 
     model = model.to(device=device, dtype=torch.float32).eval()
     ple_table = model.ple_tables[1]
     ple_w = torch.randn((ple_table.padded_vocab_size, ple_table.head_dim), dtype=torch.float32) * 0.05
-    model.set_ple_table(ple_w, layer_idx=1)
+    set_ple_table(model, ple_w, layer_idx=1)
 
     # Non-divisible length (23 = 5 * 4 + 3) crossing indexer_budget=8 and PLE EOS boundaries.
     gen = torch.Generator(device="cpu").manual_seed(42)

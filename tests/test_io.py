@@ -12,6 +12,7 @@ import torch
 
 import qwen4_ssd.io as io_mod
 from qwen4_ssd.io import AlignedBuffer, MissingCompilerError, open_block_reader
+from qwen4_ssd.pinned import pinned_empty
 
 
 def _make_deterministic_bytes(size: int, seed: int = 17) -> bytes:
@@ -42,9 +43,6 @@ def test_unaligned_reads_eof_and_validation(tmp_path: Path) -> None:
 
         with pytest.raises(EOFError):
             reader.read(9000, 1001)
-        for bad_off, bad_len in [(-1, 10), (0, -1)]:
-            with pytest.raises(ValueError):
-                reader.read(bad_off, bad_len)
         with pytest.raises(EOFError):
             reader.read(10_001, 1)
         # A failed batch leaves the reader usable.
@@ -197,47 +195,27 @@ def test_close_drains_groups_that_were_never_awaited(tmp_path: Path) -> None:
     assert reader.closed
 
 
-def test_destinations_may_be_pinned_buffers_tensors_or_bytearrays(tmp_path: Path) -> None:
+def test_destinations_may_be_aligned_buffers_arrays_or_bytearrays(tmp_path: Path) -> None:
     payload = _make_deterministic_bytes(64 * 1024 + 321, seed=808)
     file_path = tmp_path / "dst_buffers.bin"
     file_path.write_bytes(payload)
 
-    with (
-        open_block_reader(file_path) as reader,
-        AlignedBuffer(8192, pin_memory=False) as unpinned_buf,
-        AlignedBuffer(4096, pin_memory=True) as pinned_buf,
-    ):
-        pinned_tensor = pinned_buf.as_tensor()
-        assert pinned_tensor.dtype == torch.uint8
-        if torch.cuda.is_available():
-            assert pinned_buf.pinned is True
-            assert pinned_tensor.is_pinned()
-
-        # A page-aligned destination is read into directly; an unaligned range goes through the bounce buffer.
-        assert reader.read_into(4096, 8192, unpinned_buf) == 8192
-        assert bytes(unpinned_buf.view) == payload[4096 : 4096 + 8192]
-        assert reader.read_into(123, 3000, pinned_buf) == 3000
-        assert bytes(pinned_buf.view[:3000]) == payload[123:3123]
-        assert bytes(pinned_tensor[:3000].numpy()) == payload[123:3123]
-
+    with open_block_reader(file_path) as reader, AlignedBuffer(8192) as buf:
         ba = bytearray(1024)
-        t_u8 = torch.empty(2048, dtype=torch.uint8)
-        t_bf16 = torch.empty((4, 8), dtype=torch.bfloat16)  # 64 bytes
-        res = reader.read_batch(
-            [(500, 1024, ba), (8192, 2048, t_u8), (64 * 1024, 64, t_bf16), (0, 4096, pinned_buf)]
-        )
+        u8 = np.empty(2048, dtype=np.uint8)
+        f32 = np.empty((4, 4), dtype=np.float32)  # 64 bytes
+        # A page-aligned destination is read into directly; the other ranges go through the bounce buffer.
+        res = reader.read_batch([(500, 1024, ba), (8192, 2048, u8), (64 * 1024, 64, f32), (4096, 8192, buf)])
         assert isinstance(res[0], memoryview) and bytes(res[0]) == payload[500:1524]
         assert bytes(ba) == payload[500:1524]
-        assert isinstance(res[1], memoryview) and bytes(t_u8.numpy()) == payload[8192 : 8192 + 2048]
-        assert isinstance(res[2], memoryview) and bytes(res[2]) == payload[64 * 1024 : 64 * 1024 + 64]
-        assert isinstance(res[3], memoryview) and bytes(pinned_buf.view) == payload[0:4096]
+        assert u8.tobytes() == payload[8192 : 8192 + 2048]
+        assert f32.tobytes() == payload[64 * 1024 : 64 * 1024 + 64]
+        assert isinstance(res[3], memoryview) and bytes(buf.view) == payload[4096 : 4096 + 8192]
 
         with pytest.raises(TypeError):
-            reader.read_into(0, 16, b"0" * 16)
+            reader.read_batch([(0, 16, b"0" * 16)])
         with pytest.raises(ValueError):
-            reader.read_into(0, 100, bytearray(64))
-        with pytest.raises(ValueError):
-            reader.read_into(0, 16, torch.empty(32, dtype=torch.uint8)[::2])
+            reader.read_batch([(0, 100, bytearray(64))])
 
 
 def test_a_large_unaligned_batch_is_read_in_full(tmp_path: Path) -> None:
@@ -255,7 +233,7 @@ def test_a_large_unaligned_batch_is_read_in_full(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned host memory needs CUDA")
-def test_pinned_aligned_buffer_pins_the_requested_size_not_the_next_power_of_two() -> None:
+def test_pinned_memory_pins_the_requested_size_not_the_next_power_of_two() -> None:
     def rss_mib() -> float:
         with open("/proc/self/status") as status:
             return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 1024
@@ -263,8 +241,8 @@ def test_pinned_aligned_buffer_pins_the_requested_size_not_the_next_power_of_two
     torch.zeros(1, device="cuda")
     gc.collect()  # memory freed by garbage from earlier tests must not land inside the measured window
     before = rss_mib()
-    with AlignedBuffer(20 << 20, pin_memory=True) as buf:  # 20 MiB; PyTorch's allocator would pin 32 MiB
-        grown = rss_mib() - before
-        assert buf.as_tensor().is_pinned()
-        assert buf.address % 4096 == 0
+    buf = pinned_empty(20 << 20)  # 20 MiB; PyTorch's allocator would pin 32 MiB
+    grown = rss_mib() - before
+    assert buf.is_pinned()
+    assert buf.data_ptr() % 4096 == 0
     assert grown == pytest.approx(20.0, abs=1.5)

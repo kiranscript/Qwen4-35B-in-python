@@ -18,34 +18,11 @@ def state_vram_bytes(
     kv_dtype: torch.dtype | None = None,
 ) -> tuple[int, int]:
     """Return exact ``(recurrent_state_bytes, kv_cache_bytes)`` for ``Qwen4State.allocate``."""
-    if max_seq_len <= 0 or max_seq_len > config.max_position_embeddings:
-        raise ValueError(f"max_seq_len must be in [1, {config.max_position_embeddings}], got {max_seq_len}.")
-    resolved_kv_dtype = dtype if kv_dtype is None else kv_dtype
-    if resolved_kv_dtype not in _SUPPORTED_KV_DTYPES:
-        raise ValueError(f"Unsupported kv_dtype: {resolved_kv_dtype}.")
-
-    dtype_bytes = dtype.itemsize
-    kv_bytes = resolved_kv_dtype.itemsize
-    conv_history = max(config.linear_conv_kernel_dim - 1, 0)
-    ratio = config.indexer_compress_ratio
-    max_groups = max_seq_len // ratio
-
-    recurrent_bytes = 0
-    kv_cache_bytes = 0
-    for layer_idx in range(config.num_hidden_layers):
-        if config.is_linear_layer(layer_idx):
-            recurrent_bytes += config.linear_conv_dim * conv_history * dtype_bytes
-            recurrent_bytes += (
-                config.linear_num_value_heads * config.linear_key_head_dim * config.linear_value_head_dim * 4
-            )
-            if config.is_ple_layer(layer_idx):
-                recurrent_bytes += config.hc_hidden_size * config.ple_conv_history_len * dtype_bytes
-        else:
-            kv_cache_bytes += 2 * config.num_key_value_heads * max_seq_len * config.head_dim * kv_bytes
-            kv_cache_bytes += max_groups * config.indexer_head_dim * kv_bytes
-            kv_cache_bytes += ratio * config.indexer_head_dim * dtype_bytes
-            kv_cache_bytes += 2 * ratio * config.rotary_dim * dtype_bytes
-    return recurrent_bytes, kv_cache_bytes
+    state = Qwen4State.allocate(config, max_seq_len, "meta", dtype, kv_dtype)
+    sizes = [0, 0]
+    for layer in state.layer_states:
+        sizes[isinstance(layer, SparseAttentionState)] += sum(t.nbytes for t in vars(layer).values() if t is not None)
+    return sizes[0], sizes[1]
 
 
 @dataclass

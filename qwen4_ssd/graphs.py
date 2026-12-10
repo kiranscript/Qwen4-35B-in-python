@@ -68,8 +68,7 @@ class DecodeGraphs:
         res = self.residency
         routed = triton_moe_decode(
             self.mlp_in[0],
-            res.vram_bank,
-            res.vram_bank[:0],  # decoding runs every expert, Spare slots included, from the bank
+            res.vram_bank,  # decoding runs every expert, Spare slots included, from the bank
             self.slots,
             self.weights,
             res.layout,

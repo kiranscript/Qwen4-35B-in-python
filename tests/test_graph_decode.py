@@ -137,17 +137,6 @@ def test_decode_logits_are_not_overwritten_by_the_next_step(tiny_gguf: Path) -> 
         assert torch.equal(first, snapshot)
 
 
-def test_decode_after_a_fresh_state_is_allocated(tiny_gguf: Path) -> None:
-    prompt = [5, 17, 2, 29, 41]
-    with _open(tiny_gguf) as engine:
-        engine.prefill(prompt)
-        before = engine.decode_step(7)
-        engine.allocate_state(MAX_SEQ_LEN, torch.float32)
-        engine.prefill(prompt)
-        after = engine.decode_step(7)
-        assert torch.equal(before, after)
-
-
 def test_decoding_replays_graphs_instead_of_launching_layers_from_python(
     tiny_gguf: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

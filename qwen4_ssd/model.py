@@ -14,14 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import Qwen4Config
-from .pinned import host_empty
-from .quant import (
-    QuantTensor,
-    QuantType,
-    dequantize_q4_0_rows,
-    dequantize_weight,
-    row_bytes,
-)
+from .quant import QuantTensor, QuantType, dequantize_q4_0, row_bytes
 from .state import DeltaNetState, Qwen4State, SparseAttentionState
 
 if TYPE_CHECKING:
@@ -66,15 +59,8 @@ class QuantLinear(nn.Module):
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse=recurse)
-        new_data = fn(self.weight.data)
-        if new_data.dtype != torch.uint8:
-            raise RuntimeError(f"QuantLinear raw weight must stay uint8, got {new_data.dtype}.")
-        self.weight = QuantTensor(
-            data=new_data.contiguous(),
-            quant_type=self.weight.quant_type,
-            out_features=self.weight.out_features,
-            in_features=self.weight.in_features,
-        )
+        w = self.weight
+        self.weight = QuantTensor(fn(w.data).contiguous(), w.quant_type, w.out_features, w.in_features)
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -92,8 +78,6 @@ class CPUTokenEmbedding(nn.Module):
         out_dtype: torch.dtype,
     ) -> None:
         super().__init__()
-        if weight.device.type != "cpu":
-            raise ValueError(f"CPUTokenEmbedding weight must reside on CPU, got {weight.device}.")
         self.weight = weight
         self.out_device = torch.device(out_device)
         self.out_dtype = out_dtype
@@ -101,20 +85,13 @@ class CPUTokenEmbedding(nn.Module):
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse=recurse)
         probe = fn(torch.empty(0, dtype=self.out_dtype, device=self.out_device))
-        self.out_device = probe.device
-        self.out_dtype = probe.dtype
+        self.out_device, self.out_dtype = probe.device, probe.dtype
         return self
 
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
         ids_cpu = token_ids.detach().to(device="cpu", dtype=torch.long)
         if isinstance(self.weight, QuantTensor):
-            if self.weight.quant_type == QuantType.Q4_0:
-                emb = dequantize_q4_0_rows(self.weight.data, ids_cpu, dtype=self.out_dtype)
-            else:
-                flat = ids_cpu.reshape(-1)
-                rows = torch.index_select(self.weight.data, 0, flat).contiguous()
-                qt = QuantTensor(rows, self.weight.quant_type, int(rows.shape[0]), self.weight.in_features)
-                emb = dequantize_weight(qt, dtype=self.out_dtype).reshape(*ids_cpu.shape, self.weight.in_features)
+            emb = dequantize_q4_0(self.weight.data[ids_cpu], self.out_dtype)
         else:
             emb = F.embedding(ids_cpu, self.weight).to(dtype=self.out_dtype)
         return emb.to(device=self.out_device)
@@ -219,27 +196,21 @@ class PLETable:
         self.head_vocab_sizes = head_vocab_sizes
         self.head_offsets = head_offsets
         self.total_vocab_size = sum(head_vocab_sizes)
-        self.min_vocab_size = max(
-            offset + size for offset, size in zip(head_offsets, head_vocab_sizes, strict=True)
-        )
+        self.min_vocab_size = max(offset + size for offset, size in zip(head_offsets, head_vocab_sizes, strict=True))
         self.padded_vocab_size = math.ceil(self.total_vocab_size / make_divisible_by) * make_divisible_by
 
         self._multipliers_u64 = np.asarray(layer_multipliers, dtype=np.uint64)
         self._head_vocab_sizes_u64 = np.asarray(head_vocab_sizes, dtype=np.uint64)
         self._head_offsets_i64 = np.asarray(head_offsets, dtype=np.int64)
-        self._weight: torch.Tensor | np.ndarray | None = None
-        self._is_bf16_u16 = False
         self._reader: BlockReader | None = None
         self._reader_offset = 0
-        self._reader_num_rows = 0
         self._reader_row_bytes = 0
         self._reader_type = _GGML_Q4_0
         self._stats_callback: Callable[[int, float], None] | None = None
 
     @classmethod
     def from_config(cls, config: Qwen4Config, layer_idx: int, ple_layer_index: int = 0) -> PLETable:
-        assert config.eos_token_id is not None
-        assert config.ple_embed_dim is not None
+        assert config.eos_token_id is not None and config.ple_embed_dim is not None
         multipliers = (
             config.ple_layer_multipliers
             if config.ple_layer_multipliers is not None
@@ -267,12 +238,8 @@ class PLETable:
         )
 
     @property
-    def weight(self) -> torch.Tensor | np.ndarray | None:
-        return self._weight
-
-    @property
     def is_configured(self) -> bool:
-        return self._weight is not None or self._reader is not None
+        return self._reader is not None
 
     def set_block_reader(
         self,
@@ -294,65 +261,11 @@ class PLETable:
             raise ValueError(f"Unsupported O_DIRECT PLE table tensor_type={type_id}; expected Q4_0, BF16, F16, or F32.")
         if num_rows < self.min_vocab_size:
             raise ValueError(f"Expected PLE table with at least {self.min_vocab_size} rows, got {num_rows}.")
-        if data_offset < 0 or data_offset + num_rows * r_bytes > reader.file_size:
-            raise ValueError(
-                f"PLE table byte range [{data_offset}, {data_offset + num_rows * r_bytes}) "
-                f"exceeds file size {reader.file_size}."
-            )
-        self._weight = None
-        self._is_bf16_u16 = False
         self._reader = reader
         self._reader_offset = data_offset
-        self._reader_num_rows = num_rows
         self._reader_row_bytes = r_bytes
         self._reader_type = type_id
         self._stats_callback = stats_callback
-
-    def set_weight(self, weight: torch.Tensor | np.ndarray) -> None:
-        self._reader = None
-        self._stats_callback = None
-        if isinstance(weight, torch.Tensor):
-            if weight.device.type != "cpu":
-                raise ValueError(f"PLE table must remain on CPU, got device={weight.device}.")
-            if weight.ndim != 2 or weight.shape[0] < self.min_vocab_size or weight.shape[1] != self.head_dim:
-                raise ValueError(
-                    f"Expected PLE table shape (>= {self.min_vocab_size}, {self.head_dim}), got {tuple(weight.shape)}."
-                )
-            if weight.dtype not in {torch.float32, torch.bfloat16, torch.float16}:
-                raise ValueError(f"Unsupported PLE table dtype: {weight.dtype}.")
-            self._weight = weight
-            self._is_bf16_u16 = False
-            return
-
-        if isinstance(weight, np.ndarray):
-            if weight.ndim != 2 or weight.shape[0] < self.min_vocab_size:
-                raise ValueError(
-                    f"Expected 2D PLE table with at least {self.min_vocab_size} rows, got shape={weight.shape}."
-                )
-            if weight.dtype == np.uint8 and weight.shape[1] == self.head_dim * 2:
-                if weight.strides[1] != 1 or weight.strides[0] % 2 != 0:
-                    raise ValueError(
-                        f"uint8 BF16 PLE table must have contiguous even-stride rows, got strides={weight.strides}."
-                    )
-                self._weight = weight.view(np.uint16)
-                self._is_bf16_u16 = True
-                return
-            if weight.dtype == np.uint16 and weight.shape[1] == self.head_dim:
-                self._weight = weight
-                self._is_bf16_u16 = True
-                return
-            if weight.dtype in (np.float32, np.float16) and weight.shape[1] == self.head_dim:
-                self._weight = weight
-                self._is_bf16_u16 = False
-                return
-            raise ValueError(
-                f"Unsupported numpy PLE table dtype/shape: dtype={weight.dtype}, shape={weight.shape}, "
-                f"expected head_dim={self.head_dim}."
-            )
-
-        raise TypeError(
-            f"Expected CPU torch.Tensor or numpy.ndarray/memmap for PLE table weight, got {type(weight).__name__}."
-        )
 
     def compute_row_ids_prefill(self, token_ids: np.ndarray, prev_history: np.ndarray) -> np.ndarray:
         seq_len = int(token_ids.shape[0])
@@ -403,45 +316,29 @@ class PLETable:
         return row_ids
 
     def gather_rows(self, row_ids: np.ndarray) -> torch.Tensor:
-        if self._reader is not None:
-            n_tokens = 1 if row_ids.ndim == 1 else int(row_ids.shape[0])
-            flat_idx = np.ascontiguousarray(row_ids.reshape(-1), dtype=np.int64)
-            if flat_idx.size > 0 and (flat_idx.min() < 0 or flat_idx.max() >= self._reader_num_rows):
-                raise IndexError(f"PLE row index out of range [0, {self._reader_num_rows}).")
-            unique_idx, inverse = np.unique(flat_idx, return_inverse=True)
-            n_unique = int(unique_idx.size)
-            raw_rows = np.empty((n_unique, self._reader_row_bytes), dtype=np.uint8)
-            reqs = [
-                (self._reader_offset + int(r) * self._reader_row_bytes, self._reader_row_bytes, raw_rows[i])
-                for i, r in enumerate(unique_idx)
-            ]
-            t0 = time.perf_counter()
-            self._reader.read_batch(reqs)
-            elapsed = time.perf_counter() - t0
-            if self._stats_callback is not None:
-                self._stats_callback(n_unique * self._reader_row_bytes, elapsed)
-            if self._reader_type == _GGML_Q4_0:
-                rows = dequantize_q4_0_rows(raw_rows, dtype=torch.float32)
-            elif self._reader_type == _GGML_BF16:
-                rows = torch.from_numpy(raw_rows.view(np.uint16)).view(torch.bfloat16)
-            elif self._reader_type == _GGML_F16:
-                rows = torch.from_numpy(raw_rows.view(np.float16))
-            else:
-                rows = torch.from_numpy(raw_rows.view(np.float32))
-            return rows[torch.from_numpy(inverse)].reshape(n_tokens, self.embed_dim)
-
-        if self._weight is None:
-            raise RuntimeError(
-                f"PLE table weight for layer {self.layer_idx} has not been set. Call model.set_ple_table(...) first."
-            )
+        """Read the rows of the PLE table off the SSD: ``(tokens, embed_dim)``."""
+        assert self._reader is not None
         n_tokens = 1 if row_ids.ndim == 1 else int(row_ids.shape[0])
-        flat_idx = np.ascontiguousarray(row_ids.reshape(-1), dtype=np.int64)
-        if isinstance(self._weight, torch.Tensor):
-            rows = torch.index_select(self._weight, 0, torch.from_numpy(flat_idx))
-            return rows.reshape(n_tokens, self.embed_dim)
-        rows_np = np.ascontiguousarray(self._weight[flat_idx])
-        rows = torch.from_numpy(rows_np).view(torch.bfloat16) if self._is_bf16_u16 else torch.from_numpy(rows_np)
-        return rows.reshape(n_tokens, self.embed_dim)
+        unique_idx, inverse = np.unique(row_ids.reshape(-1), return_inverse=True)
+        raw_rows = np.empty((unique_idx.size, self._reader_row_bytes), dtype=np.uint8)
+        reqs = [
+            (self._reader_offset + int(r) * self._reader_row_bytes, self._reader_row_bytes, raw_rows[i])
+            for i, r in enumerate(unique_idx)
+        ]
+        t0 = time.perf_counter()
+        self._reader.read_batch(reqs)
+        elapsed = time.perf_counter() - t0
+        if self._stats_callback is not None:
+            self._stats_callback(unique_idx.size * self._reader_row_bytes, elapsed)
+        if self._reader_type == _GGML_Q4_0:
+            rows = dequantize_q4_0(torch.from_numpy(raw_rows))
+        elif self._reader_type == _GGML_BF16:
+            rows = torch.from_numpy(raw_rows.view(np.uint16)).view(torch.bfloat16)
+        elif self._reader_type == _GGML_F16:
+            rows = torch.from_numpy(raw_rows.view(np.float16))
+        else:
+            rows = torch.from_numpy(raw_rows.view(np.float32))
+        return rows[torch.from_numpy(inverse)].reshape(n_tokens, self.embed_dim)
 
     def lookup_prefill(self, token_ids: np.ndarray, prev_history: np.ndarray) -> torch.Tensor:
         return self.gather_rows(self.compute_row_ids_prefill(token_ids, prev_history))
@@ -510,8 +407,6 @@ class RMSNorm(nn.Module):
 
     def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6) -> None:
         super().__init__()
-        if group_size is not None and hidden_size % group_size != 0:
-            raise ValueError(f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size}).")
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.group_size = group_size
         self.eps = eps
@@ -532,8 +427,6 @@ class RMSNormGated(nn.Module):
 
     def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "sigmoid") -> None:
         super().__init__()
-        if activation not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported activation: {activation!r}.")
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.eps = eps
         self.activation = activation
@@ -905,42 +798,25 @@ class SparseAttention(nn.Module):
             else max(1, min(128, max_attn_elems // max(self.num_heads * total_len, 1)))
         )
 
-        attn_out = (
-            torch.empty((seq_len, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
-            if q_chunk < seq_len
-            else None
-        )
-        single_out: torch.Tensor | None = None
-        in_grad = torch.is_grad_enabled()
+        attn_out = torch.empty((seq_len, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(q0 + q_chunk, seq_len)
             tile_len = q1 - q0
             q_rows = q_grouped[:, :, q0:q1, :].reshape(self.num_kv_heads, self.num_kv_groups * tile_len, self.head_dim)
             attn_weights = torch.bmm(q_rows, k_t).view(self.num_kv_heads, self.num_kv_groups, tile_len, total_len)
             attn_weights = attn_weights * self.scaling
-            m_slice = ~mask[q0:q1].view(1, 1, tile_len, total_len)
-            if in_grad:
-                attn_weights = attn_weights.masked_fill(m_slice, float("-inf"))
-            else:
-                attn_weights.masked_fill_(m_slice, float("-inf"))
+            attn_weights = attn_weights.masked_fill_(~mask[q0:q1].view(1, 1, tile_len, total_len), float("-inf"))
             attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
-            del attn_weights, m_slice
-            tile_out = (
+            del attn_weights
+            attn_out[q0:q1] = (
                 torch.bmm(attn_probs.view(self.num_kv_heads, self.num_kv_groups * tile_len, total_len), v_all)
                 .reshape(self.num_heads, tile_len, self.head_dim)
                 .transpose(0, 1)
             )
             del attn_probs
-            if attn_out is not None:
-                attn_out[q0:q1].copy_(tile_out)
-                del tile_out
-            else:
-                single_out = tile_out.contiguous()
 
         del mask
-        final_out = attn_out if attn_out is not None else single_out
-        assert final_out is not None
-        out_flat = final_out.reshape(seq_len, self.num_heads * self.head_dim) * torch.sigmoid(gate)
+        out_flat = attn_out.reshape(seq_len, self.num_heads * self.head_dim) * torch.sigmoid(gate)
         return self.o_proj(out_flat)
 
 
@@ -984,115 +860,37 @@ class SparseAttention(nn.Module):
 
 
 class MoEExperts(nn.Module):
-    """Collection of Routed experts (SwiGLU gate/up/down triplets)."""
+    """The Routed experts (SwiGLU gate/up/down triplets) of one layer.
+
+    A loaded model keeps none of their weights: they stay in the GGUF and run through the ``ResidencyManager``.
+    Running them without one is the tests' eager reference (ADR-0008).
+    """
 
     def __init__(self, config: Qwen4Config) -> None:
         super().__init__()
         self.num_experts = config.num_experts
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.moe_intermediate_size
-        self.gate_proj: nn.Parameter | None = nn.Parameter(
-            torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
-        )
-        self.up_proj: nn.Parameter | None = nn.Parameter(
-            torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
-        )
+        shape = (config.num_experts, config.moe_intermediate_size, config.hidden_size)
+        self.gate_proj: nn.Parameter | None = nn.Parameter(torch.empty(shape))
+        self.up_proj: nn.Parameter | None = nn.Parameter(torch.empty(shape))
         self.down_proj: nn.Parameter | None = nn.Parameter(
             torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size)
         )
-        self._reader: BlockReader | None = None
-        self._expert_offsets: list[ExpertOffset] = []
-        self._scratch: dict[tuple[str, int, bool], torch.Tensor] = {}
-        self._stats_callback: Callable[[int, float], None] | None = None
+        # Set for a loaded model: where the experts are in the GGUF.
+        self.source: tuple[BlockReader, list[ExpertOffset], Callable[[int, float], None] | None] | None = None
 
     def set_streaming(
         self,
         reader: BlockReader,
         expert_offsets: Sequence[ExpertOffset],
         *,
-        scratch: dict[tuple[str, int, bool], torch.Tensor] | None = None,
         stats_callback: Callable[[int, float], None] | None = None,
     ) -> None:
-        if len(expert_offsets) != self.num_experts:
-            raise ValueError(f"Expected {self.num_experts} expert offsets, got {len(expert_offsets)}.")
         self.register_parameter("gate_proj", None)
         self.register_parameter("up_proj", None)
         self.register_parameter("down_proj", None)
-        self._reader = reader
-        self._expert_offsets = list(expert_offsets)
-        self._scratch = {} if scratch is None else scratch
-        self._stats_callback = stats_callback
-
-    @staticmethod
-    def _linear(x: torch.Tensor, w: QuantTensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        return _triton_quant_linear(x, w, out_dtype=out_dtype)
-
-    def _scratch_buf(self, slot: str, nbytes: int, pin: bool) -> torch.Tensor:
-        key = (slot, nbytes, pin)
-        buf = self._scratch.get(key)
-        if buf is None:
-            buf = host_empty(nbytes, pin=pin)
-            self._scratch[key] = buf
-        return buf
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        top_k_index: torch.Tensor,
-        top_k_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        if self._reader is not None:
-            out = torch.zeros_like(hidden_states, dtype=torch.float64)
-            dev = hidden_states.device
-            pin = dev.type == "cuda"
-            for expert_idx in top_k_index.unique().tolist():
-                loc = self._expert_offsets[expert_idx]
-                gate_buf = self._scratch_buf("gate", loc.gate_bytes, pin)
-                up_buf = self._scratch_buf("up", loc.up_bytes, pin)
-                down_buf = self._scratch_buf("down", loc.down_bytes, pin)
-
-                t0 = time.perf_counter()
-                self._reader.read_batch(
-                    [
-                        (loc.gate_offset, loc.gate_bytes, gate_buf),
-                        (loc.up_offset, loc.up_bytes, up_buf),
-                        (loc.down_offset, loc.down_bytes, down_buf),
-                    ]
-                )
-                elapsed = time.perf_counter() - t0
-                if self._stats_callback is not None:
-                    self._stats_callback(loc.gate_bytes + loc.up_bytes + loc.down_bytes, elapsed)
-
-                gate_qt = QuantTensor.from_raw(
-                    gate_buf, loc.gate_quant_type, self.intermediate_size, self.hidden_size, device=dev
-                )
-                up_qt = QuantTensor.from_raw(
-                    up_buf, loc.up_quant_type, self.intermediate_size, self.hidden_size, device=dev
-                )
-                down_qt = QuantTensor.from_raw(
-                    down_buf, loc.down_quant_type, self.hidden_size, self.intermediate_size, device=dev
-                )
-
-                token_idx, slot_idx = torch.where(top_k_index == expert_idx)
-                x_e = hidden_states[token_idx]
-                g = self._linear(x_e, gate_qt, out_dtype=torch.float32)
-                u = self._linear(x_e, up_qt, out_dtype=torch.float32)
-                expert_out = self._linear(F.silu(g) * u, down_qt, out_dtype=torch.float32)
-                weighted = expert_out * top_k_weights[token_idx, slot_idx, None].float()
-                out.index_add_(0, token_idx, weighted.double())
-                del gate_qt, up_qt, down_qt
-            return out.to(hidden_states.dtype)
-
-        assert self.gate_proj is not None and self.up_proj is not None and self.down_proj is not None
-        out = torch.zeros_like(hidden_states, dtype=torch.float64)
-        for expert_idx in top_k_index.unique().tolist():
-            token_idx, slot_idx = torch.where(top_k_index == expert_idx)
-            x_e = hidden_states[token_idx]
-            h = F.silu(F.linear(x_e, self.gate_proj[expert_idx])) * F.linear(x_e, self.up_proj[expert_idx])
-            expert_out = F.linear(h, self.down_proj[expert_idx])
-            weighted = expert_out * top_k_weights[token_idx, slot_idx, None]
-            out.index_add_(0, token_idx, weighted.double())
-        return out.to(hidden_states.dtype)
+        self.source = (reader, list(expert_offsets), stats_callback)
 
 
 class SharedExpert(nn.Module):
@@ -1146,11 +944,7 @@ class MoEBlock(nn.Module):
         top_weights, top_indices = self.route(hidden_states)
 
         if residency is not None and layer_idx is not None:
-            down_qt = (
-                self.experts._expert_offsets[0].down_quant_type
-                if self.experts._expert_offsets
-                else residency.expert_offsets[(layer_idx, 0)].down_quant_type
-            )
+            down_qt = residency.expert_offsets[(layer_idx, 0)].down_quant_type
             routed_out = residency.execute_prefill(layer_idx, hidden_states, top_indices, top_weights, down_qt)
         else:
             routed_out = self.experts(hidden_states, top_indices, top_weights)
@@ -1246,8 +1040,7 @@ class DecoderLayer(nn.Module):
         ``attend`` runs this layer's Sparse-attention module: prompt processing and decoding differ only there.
         """
         if self.ple is not None:
-            if ple_embedding is None or not isinstance(state, DeltaNetState) or state.ple_conv_state is None:
-                raise ValueError("PLE layer requires ple_embedding and DeltaNetState.ple_conv_state.")
+            assert ple_embedding is not None and isinstance(state, DeltaNetState) and state.ple_conv_state is not None
             hidden_states = hidden_states + self.ple(hidden_states, ple_embedding, state.ple_conv_state)
 
         attn_hc = self.attn_hyper_connection(hidden_states)
@@ -1347,18 +1140,6 @@ class Qwen4Model(nn.Module):
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def set_ple_table(self, weight: torch.Tensor | np.ndarray, layer_idx: int | None = None) -> None:
-        """Attach a CPU-backed PLE table weight for the target decoder layer."""
-        if not self.ple_tables:
-            raise ValueError("Cannot attach PLE table: config has no ple_layer_ids enabled.")
-        if layer_idx is None:
-            if len(self.ple_tables) != 1:
-                raise ValueError("layer_idx must be specified when multiple PLE layers are configured.")
-            layer_idx = next(iter(self.ple_tables))
-        if layer_idx not in self.ple_tables:
-            raise ValueError(f"Layer {layer_idx} is not a configured PLE layer: {sorted(self.ple_tables)}.")
-        self.ple_tables[layer_idx].set_weight(weight)
-
     def _eval_lm_head(self, reduced: torch.Tensor, *, offload_to_cpu: bool = False) -> torch.Tensor:
         rows = int(reduced.shape[0])
         vocab_size = self.config.vocab_size
@@ -1380,7 +1161,7 @@ class Qwen4Model(nn.Module):
         self,
         token_ids: torch.Tensor,
         state: Qwen4State,
-        ple_embeddings: dict[int, torch.Tensor] | torch.Tensor | None = None,
+        ple_embeddings: dict[int, torch.Tensor] | None = None,
         *,
         residency: ResidencyManager | None = None,
         return_last_only: bool = False,
@@ -1391,34 +1172,7 @@ class Qwen4Model(nn.Module):
         seq_len = int(token_ids.shape[0])
         x = self.embed_tokens(token_ids)
 
-        if self.config.has_ple:
-            if ple_embeddings is None:
-                raise ValueError("ple_embeddings must be provided when PLE layers are enabled.")
-            if isinstance(ple_embeddings, torch.Tensor):
-                if len(self.ple_tables) != 1:
-                    raise ValueError(
-                        f"Expected dict mapping layer_idx -> tensor for {len(self.ple_tables)} PLE layers."
-                    )
-                ple_map = {next(iter(self.ple_tables)): ple_embeddings}
-            else:
-                ple_map = ple_embeddings
-
-            expected_shape = (seq_len, self.config.ple_embed_dim)
-            for layer_idx in self.ple_tables:
-                if layer_idx not in ple_map:
-                    raise ValueError(f"Missing PLE embedding for layer {layer_idx}.")
-                ple_emb = ple_map[layer_idx]
-                if ple_emb.shape != expected_shape:
-                    raise ValueError(
-                        f"Expected PLE embedding shape {expected_shape} for layer {layer_idx}, "
-                        f"got {tuple(ple_emb.shape)}."
-                    )
-                if ple_emb.device != x.device:
-                    raise ValueError(
-                        f"PLE embedding for layer {layer_idx} must be on {x.device}, got {ple_emb.device}."
-                    )
-        else:
-            ple_map = {}
+        ple_map = ple_embeddings or {}
 
         position_ids = torch.arange(past_len, past_len + seq_len, device=x.device, dtype=torch.long)
         cos, sin = self.rotary_emb(position_ids, dtype=x.dtype)

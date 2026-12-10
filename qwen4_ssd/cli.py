@@ -63,7 +63,7 @@ def _measure_phase(
 ) -> dict[str, Any]:
     # The GGUF aligns tensors to 32 bytes, so most requests straddle a page boundary.
     max_slot = (file_bytes - slice_bytes) // 32
-    buffers = [AlignedBuffer(slice_bytes, pin_memory=False) for _ in range(burst_slices)]
+    buffers = [AlignedBuffer(slice_bytes) for _ in range(burst_slices)]
     latencies_ms: list[float] = []
     bytes_read = 0
     try:
@@ -462,16 +462,72 @@ def run_interactive_chat(
     return 0
 
 
-class _ExplicitIntAction(argparse.Action):
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        setattr(namespace, self.dest, int(values))
-        setattr(namespace, f"_{self.dest}_explicit", True)
+def _add_generation_arguments(parser: argparse.ArgumentParser) -> None:
+    """The options ``generate`` and ``chat`` share."""
+    parser.add_argument(
+        "-m",
+        "--model",
+        type=Path,
+        default=None,
+        help="Path to a GGUF file or directory (default: download/use Pinned GGUF).",
+    )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Bypass ChatML template and encode prompt/input as raw plain text.",
+    )
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Set reasoning effort off (<think></think>) and suppress <think>...</think> blocks.",
+    )
+    parser.add_argument(
+        "--system",
+        type=str,
+        default=None,
+        help="Optional system prompt inserted after Qwen4's reasoning-effort header.",
+    )
+    parser.add_argument("--max-tokens", type=int, default=256, help="Maximum tokens per generation (default: 256).")
+    parser.add_argument(
+        "--temp",
+        "--temperature",
+        dest="temp",
+        type=float,
+        default=0.0,
+        help="Sampling temperature (0.0 selects deterministic greedy decoding, default: 0.0).",
+    )
+    parser.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling p in (0.0, 1.0] (default: 1.0).")
+    parser.add_argument("--top-k", type=int, default=0, help="Top-k filtering limit (0 disables, default: 0).")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for sampling when --temp > 0 (default: 0).")
+    parser.add_argument(
+        "--max-context",
+        type=int,
+        default=None,
+        help="Maximum context length for state and KV cache (default: 8192).",
+    )
+    parser.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
+    parser.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
+    parser.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
+    parser.add_argument(
+        "--prefetch-k",
+        type=int,
+        default=None,
+        help="How many of the top predicted experts of the next layer Lookahead prefetch reads "
+        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 6).",
+    )
+    parser.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
+    parser.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Target compute device (default: cuda if available else cpu).",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print prefill/decode tok/s, cache hit rates, peak VRAM/RSS, and NVMe GB/s to stderr.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -484,15 +540,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     generate = subparsers.add_parser(
         "generate",
-        help="Run text generation from the Pinned GGUF or interactive chat.",
+        help="Generate text from one prompt (without -p: chat).",
         description="Run Qwen4-35B-A3B text generation from a Pinned GGUF.",
-    )
-    generate.add_argument(
-        "-m",
-        "--model",
-        type=Path,
-        default=None,
-        help="Path to a GGUF file or directory (default: download/use Pinned GGUF).",
     )
     generate.add_argument(
         "-p",
@@ -501,65 +550,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="One-shot prompt text (omit to start interactive multi-turn chat).",
     )
-    generate.add_argument(
-        "--raw",
-        action="store_true",
-        help="Bypass ChatML template and encode prompt/input as raw plain text.",
+    chat = subparsers.add_parser(
+        "chat",
+        help="Chat with the model over several turns.",
+        description="Interactive multi-turn chat with Qwen4-35B-A3B. /reset clears the conversation, /exit quits.",
     )
-    generate.add_argument(
-        "--no-thinking",
-        action="store_true",
-        help="Set reasoning effort off (<think></think>) and suppress <think>...</think> blocks.",
-    )
-    generate.add_argument(
-        "--system",
-        type=str,
-        default=None,
-        help="Optional system prompt inserted after Qwen4's reasoning-effort header.",
-    )
-    generate.add_argument("--max-tokens", type=int, default=256, help="Maximum tokens per generation (default: 256).")
-    generate.add_argument(
-        "--temp",
-        "--temperature",
-        dest="temp",
-        type=float,
-        default=0.0,
-        help="Sampling temperature (0.0 selects deterministic greedy decoding, default: 0.0).",
-    )
-    generate.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling p in (0.0, 1.0] (default: 1.0).")
-    generate.add_argument("--top-k", type=int, default=0, help="Top-k filtering limit (0 disables, default: 0).")
-    generate.add_argument("--seed", type=int, default=0, help="Random seed for sampling when --temp > 0 (default: 0).")
-    generate.add_argument(
-        "--max-context",
-        type=int,
-        default=8192,
-        action=_ExplicitIntAction,
-        help="Maximum context length for state and KV cache (default: 8192).",
-    )
-    generate.set_defaults(_max_context_explicit=False)
-    generate.add_argument("--vram-cache-mb", type=float, default=None, help="Explicit VRAM bank size in MiB.")
-    generate.add_argument("--ram-cache-mb", type=float, default=None, help="Explicit pinned RAM tier size in MiB.")
-    generate.add_argument("--no-prefetch", action="store_true", help="Disable inter-layer Lookahead prefetch.")
-    generate.add_argument(
-        "--prefetch-k",
-        type=int,
-        default=None,
-        help="How many of the top predicted experts of the next layer Lookahead prefetch reads "
-        "(default: DEFAULT_PREFETCH_K in qwen4_ssd.residency, 6).",
-    )
-    generate.add_argument("--no-verify", action="store_true", help="Skip SHA-256 check for unpinned local GGUFs.")
-    generate.add_argument("--sha256", type=str, default=None, help="Expected SHA-256 hex digest for local GGUF.")
-    generate.add_argument(
-        "--device",
-        type=str,
-        default=None,
-        help="Target compute device (default: cuda if available else cpu).",
-    )
-    generate.add_argument(
-        "--stats",
-        action="store_true",
-        help="Print prefill/decode tok/s, cache hit rates, peak VRAM/RSS, and NVMe GB/s to stderr.",
-    )
+    chat.set_defaults(prompt=None)
+    for sub in (generate, chat):
+        _add_generation_arguments(sub)
 
     bench_ssd = subparsers.add_parser(
         "bench-ssd",
@@ -598,16 +596,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_cache_and_context_args(args: argparse.Namespace) -> str | None:
-    if args.max_context <= 0:
-        return f"--max-context must be positive, got {args.max_context}."
-    if args.vram_cache_mb is not None and (not math.isfinite(args.vram_cache_mb) or args.vram_cache_mb < 0.0):
-        return f"--vram-cache-mb must be finite and >= 0, got {args.vram_cache_mb}."
-    if args.ram_cache_mb is not None and (not math.isfinite(args.ram_cache_mb) or args.ram_cache_mb < 0.0):
-        return f"--ram-cache-mb must be finite and >= 0, got {args.ram_cache_mb}."
-    return None
-
-
 def _validate_generate_args(args: argparse.Namespace) -> str | None:
     if args.max_tokens < 0:
         return f"--max-tokens must be >= 0, got {args.max_tokens}."
@@ -617,8 +605,11 @@ def _validate_generate_args(args: argparse.Namespace) -> str | None:
         return f"--top-p must be in (0.0, 1.0], got {args.top_p}."
     if args.top_k < 0:
         return f"--top-k must be >= 0, got {args.top_k}."
-    if (err := _validate_cache_and_context_args(args)) is not None:
-        return err
+    if args.max_context is not None and args.max_context <= 0:
+        return f"--max-context must be positive, got {args.max_context}."
+    for flag, mib in (("--vram-cache-mb", args.vram_cache_mb), ("--ram-cache-mb", args.ram_cache_mb)):
+        if mib is not None and (not math.isfinite(mib) or mib < 0.0):
+            return f"{flag} must be finite and >= 0, got {mib}."
     if args.raw and args.system is not None:
         return "--system cannot be used with --raw."
     return None
@@ -643,20 +634,19 @@ def _run_generate(
     from .tokenizer import load_tokenizer_from_gguf
 
     device = args.device if args.device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
-    max_seq_len = args.max_context if getattr(args, "_max_context_explicit", True) else None
 
     try:
         with (
             load_gguf(
                 args.model,
                 device=device,
-                max_seq_len=max_seq_len,
+                max_seq_len=args.max_context,
                 expected_sha256=args.sha256,
                 verify=not args.no_verify,
             ) as model,
             Engine(
                 model,
-                max_seq_len=max_seq_len,
+                max_seq_len=args.max_context,
                 vram_cache_mb=args.vram_cache_mb,
                 ram_cache_mb=args.ram_cache_mb,
                 prefetch=not args.no_prefetch,
@@ -741,34 +731,30 @@ def main(
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
 
-    if args.command == "generate":
+    if args.command in ("generate", "chat"):
         return _run_generate(args, stdin=in_stream, stdout=out_stream, stderr=err_stream)
 
-    if args.command == "bench-ssd":
-        try:
-            report = run_bench_ssd(
-                probe_dir=args.dir,
-                size_mb=args.size_mb,
-                duration_s=args.duration,
-                seed=args.seed,
-            )
-        except ValueError as exc:
-            print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
-            return 2
-        except (OSError, RuntimeError) as exc:
-            print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
-            return 1
-        except KeyboardInterrupt:
-            print("qwen4-ssd bench-ssd interrupted; temporary probe file removed.", file=err_stream)
-            return 130
-        if args.json:
-            print(json.dumps(report, indent=2), file=out_stream)
-        else:
-            print(_format_bench_table(report), file=out_stream)
-        return 0
-
-    print(f"qwen4-ssd subcommand {args.command!r} is not implemented yet.", file=err_stream)
-    return 1
+    try:
+        report = run_bench_ssd(
+            probe_dir=args.dir,
+            size_mb=args.size_mb,
+            duration_s=args.duration,
+            seed=args.seed,
+        )
+    except ValueError as exc:
+        print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"qwen4-ssd bench-ssd error: {exc}", file=err_stream)
+        return 1
+    except KeyboardInterrupt:
+        print("qwen4-ssd bench-ssd interrupted; temporary probe file removed.", file=err_stream)
+        return 130
+    if args.json:
+        print(json.dumps(report, indent=2), file=out_stream)
+    else:
+        print(_format_bench_table(report), file=out_stream)
+    return 0
 
 
 if __name__ == "__main__":
