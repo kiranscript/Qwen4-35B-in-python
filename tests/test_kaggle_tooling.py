@@ -265,3 +265,13 @@ def test_io_uring_shim_roundtrip_matches_preadv(probe: ModuleType, scratch_file:
         pytest.skip("io_uring is blocked here")
     result = probe.shim_roundtrip(str(scratch_file), rounds=4)
     assert result["verdict"] == "pass", result
+
+
+def test_reference_kernel_renders_tokens_and_logits_tool() -> None:
+    reference = _load("kaggle_reference", KAGGLE_DIR / "reference.py")
+
+    source = reference.render("1 2 3\n4 5 6\n")
+
+    compile(source, "run.py", "exec")
+    assert "TOKENS = '1 2 3\\n4 5 6\\n'" in source
+    assert "llama_model_load_from_file" in source

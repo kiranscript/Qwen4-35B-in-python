@@ -245,7 +245,13 @@ def open_engine(
     resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")
     with (
         load_gguf(
-            path, device=resolved, dtype=torch.float32, kv_dtype=torch.float32, max_seq_len=max_context, verify=False
+            path,
+            device=resolved,
+            dtype=torch.float32,
+            kv_dtype=torch.float32,
+            max_seq_len=max_context,
+            verify=verify,  # a cached hash makes this free after resolve_gguf_path; the Pinned GGUF can't skip it
+            expected_sha256=sha256,
         ) as loaded,
         Engine(loaded, max_seq_len=max_context, kv_dtype=torch.float32) as engine,
     ):

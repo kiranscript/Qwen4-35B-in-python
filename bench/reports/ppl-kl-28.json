@@ -1,0 +1,72 @@
+{
+  "benchmark": "perplexity-kl",
+  "passed": false,
+  "rule": "ours.mean_kl <= llama_cpu.mean_kl (both measured from llama.cpp CUDA)",
+  "verdict": "fail: publish the numbers, do not claim parity",
+  "model": "Pinned GGUF",
+  "device": "cuda:0",
+  "tokens": 8192,
+  "chunk_tokens": [
+    4096,
+    4096
+  ],
+  "llama_cuda": {
+    "perplexity": 7.36092928845441
+  },
+  "ours": {
+    "kind": "this engine",
+    "perplexity": 7.431738201880799,
+    "mean_kl": 0.022373049439508293,
+    "top1_agreement": 0.942626953125,
+    "chunks": [
+      {
+        "perplexity": 6.384043519287253,
+        "mean_kl": 0.020378289138156862,
+        "top1_agreement": 0.949462890625,
+        "positions": 4096
+      },
+      {
+        "perplexity": 8.651371585176896,
+        "mean_kl": 0.02436780974085971,
+        "top1_agreement": 0.935791015625,
+        "positions": 4096
+      }
+    ]
+  },
+  "llama_cpu": {
+    "kind": "llama.cpp CPU (control)",
+    "perplexity": 7.386439856703406,
+    "mean_kl": 0.020698871625472806,
+    "top1_agreement": 0.9410400390625,
+    "chunks": [
+      {
+        "perplexity": 6.365853918231405,
+        "mean_kl": 0.019180294921528434,
+        "top1_agreement": 0.944580078125,
+        "positions": 4096
+      },
+      {
+        "perplexity": 8.570648094899207,
+        "mean_kl": 0.02221744832941716,
+        "top1_agreement": 0.9375,
+        "positions": 4096
+      }
+    ]
+  },
+  "reference_source": {
+    "model": "Qwen4-35B-A3B-Q4_0.gguf",
+    "text": "wiki.test.raw",
+    "tool": "bench.benchmark llama-logits (F16 KV)",
+    "ran_on": "Kaggle Tesla T4",
+    "llama_cpp_commit": "758aae5ae0839f5fffb3aafc3bfa3c1da98269b0",
+    "seconds": {
+      "cuda": 823,
+      "cpu": 1996
+    }
+  },
+  "valid": true,
+  "invalid_reasons": [],
+  "memory_cap_bytes": 4563402752,
+  "peak_rss_bytes": 3670421504,
+  "peak_vram_bytes": 3584256000
+}

@@ -374,7 +374,20 @@ def find_nvcc() -> str | None:
     )
 
 
-def probe_llama(gguf: str | None) -> dict[str, Any]:
+def find_libcuda() -> str | None:
+    """Path of the loaded CUDA driver library. Kaggle keeps it where CMake's FindCUDAToolkit does not look."""
+    try:
+        ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+    for line in (read_text("/proc/self/maps") or "").splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) == 6 and Path(parts[5]).name.startswith("libcuda.so"):
+            return parts[5]
+    return None
+
+
+def probe_llama() -> dict[str, Any]:
     build_enabled = BUILD_LLAMA and os.environ.get("PROBE_BUILD_LLAMA", "1") != "0"
     out: dict[str, Any] = {"build_enabled": build_enabled}
     nvcc = find_nvcc()
@@ -399,8 +412,8 @@ def probe_llama(gguf: str | None) -> dict[str, Any]:
     if out["internet"]["rc"] != 0:
         out["verdict"] = "fail: no internet to clone llama.cpp (enable_internet needs a phone-verified account)"
         return out
-    src = WORKDIR / "llama.cpp"
-    shutil.rmtree(src, ignore_errors=True)
+    # Build outside the working directory: everything left there becomes kernel output, and /tmp is far larger.
+    src = Path(tempfile.mkdtemp(prefix="probe_llama_")) / "llama.cpp"
     clone = run(["git", "clone", "--depth", "1", LLAMA_REPO, str(src)], timeout=300)
     if clone["rc"] != 0:
         out["verdict"] = "fail: git clone"
@@ -409,19 +422,19 @@ def probe_llama(gguf: str | None) -> dict[str, Any]:
     out["llama_cpp_commit"] = run(["git", "-C", str(src), "rev-parse", "HEAD"])["out"].strip()
     jobs = str(os.cpu_count() or 2)
     started = time.perf_counter()
-    cfg = run(
-        [
-            "cmake",
-            "-B",
-            "build",
-            "-DGGML_CUDA=ON",
-            "-DCMAKE_CUDA_ARCHITECTURES=75",
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DLLAMA_CURL=OFF",
-        ],
-        timeout=600,
-        cwd=str(src),
-    )
+    configure = [
+        "cmake",
+        "-B",
+        "build",
+        "-DGGML_CUDA=ON",
+        "-DCMAKE_CUDA_ARCHITECTURES=75",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DLLAMA_CURL=OFF",
+    ]
+    out["libcuda"] = find_libcuda()
+    if out["libcuda"]:
+        configure.append(f"-DCUDA_cuda_driver_LIBRARY={out['libcuda']}")
+    cfg = run(configure, timeout=600, cwd=str(src))
     out["cmake_configure"] = {"rc": cfg["rc"], "tail": cfg["out"][-1200:]}
     if cfg["rc"] != 0:
         out["verdict"] = "fail: cmake configure with CUDA"
@@ -436,12 +449,10 @@ def probe_llama(gguf: str | None) -> dict[str, Any]:
         out["verdict"] = "fail: llama.cpp CUDA build"
         return out
     bench = src / "build" / "bin" / "llama-bench"
-    model = gguf or str(WORKDIR / "no-such-model.gguf")
-    smoke = run([str(bench), "-m", model, "-ngl", "0", "-p", "1", "-n", "1", "-r", "1"], timeout=900)
-    out["smoke"] = {"model": model, "rc": smoke["rc"], "tail": smoke["out"][-1500:]}
-    devices = [
-        ln for ln in smoke["out"].splitlines() if "CUDA" in ln and ("compute capability" in ln or "Device" in ln)
-    ]
+    # Lists devices without loading a model: reading the 30 GB GGUF from /kaggle/input outlasts any sane timeout.
+    smoke = run([str(bench), "--list-devices"], timeout=120)
+    out["smoke"] = {"rc": smoke["rc"], "tail": smoke["out"][-1500:]}
+    devices = [ln.strip() for ln in smoke["out"].splitlines() if ln.strip().startswith("CUDA") and ":" in ln]
     out["cuda_devices_seen"] = devices[:4]
     out["verdict"] = "pass" if devices else "fail: built, but llama-bench reported no CUDA device"
     return out
@@ -560,7 +571,9 @@ def probe_triton() -> dict[str, Any]:
         }
         for name, fn, required in cases:
             try:
-                entry["tests"][name] = {"required": required, "status": "pass", "detail": fn(dev)}
+                with torch.cuda.device(idx):  # Triton launches on the current device
+                    detail = fn(dev)
+                entry["tests"][name] = {"required": required, "status": "pass", "detail": detail}
             except Exception as exc:  # noqa: BLE001
                 entry["tests"][name] = {
                     "required": required,
@@ -626,7 +639,7 @@ def main() -> int:
     report["odirect"] = guarded("odirect", lambda: probe_odirect(gguf))
     report["io_uring"] = guarded("io_uring", lambda: probe_io_uring(gguf))
     report["triton"] = guarded("triton", probe_triton)  # before the long llama.cpp build: cheap and decisive
-    report["llama_cpp"] = guarded("llama_cpp", lambda: probe_llama(gguf))
+    report["llama_cpp"] = guarded("llama_cpp", probe_llama)
     report["summary"] = build_summary(report)
     REPORT_PATH.write_text(json.dumps(report, indent=2, default=str))
     print(json.dumps(report["summary"], indent=2))
