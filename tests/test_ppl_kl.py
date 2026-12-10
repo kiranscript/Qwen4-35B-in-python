@@ -459,3 +459,21 @@ def test_compare_refuses_a_missing_reference_directory_without_taking_the_lock(t
     rc = main(["compare", "--reference-dir", str(tmp_path / "nope")], lock_path=lock, runner=worker)
 
     assert rc == 2 and worker.calls == []
+
+
+def test_open_engine_leaves_verification_to_the_loader(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The loader refuses ``verify=False`` for the Pinned GGUF, so ``open_engine`` must not force it."""
+    seen: dict[str, object] = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_load(path: Path, **kwargs: object) -> None:
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr("qwen4_ssd.loader.resolve_gguf_path", lambda *_args, **_kwargs: tmp_path / "model.gguf")
+    monkeypatch.setattr("qwen4_ssd.loader.load_gguf", fake_load)
+    with pytest.raises(Stop), open_engine(None, device="cpu", max_context=256):
+        pass
+    assert seen["verify"] is True
